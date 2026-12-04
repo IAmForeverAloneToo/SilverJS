@@ -56,11 +56,10 @@ const REVISION: &str = "2e58f87d8350ad51224617a041c6e041d52f8444";
 const ROOTS: &[&str] = &["test/language", "test/built-ins", "test/annexB"];
 
 /// Features the reference browser does not ship: their tests are not
-/// applicable, neither passes nor failures. `SharedArrayBuffer` is a
-/// cross-origin isolated page's alone, which Silver does not make
-/// (design section 1.7); `Atomics` every page has.
+/// applicable, neither passes nor failures. (`SharedArrayBuffer`, a
+/// cross-origin isolated page's, is the engine's and is run, given to
+/// every global as d8 does: the lead, 2026-12-05.)
 const NOT_APPLICABLE: &[&str] = &[
-    "SharedArrayBuffer",
     "decorators",
     "import-defer",
     "source-phase-imports",
@@ -519,7 +518,13 @@ fn run_mode(
     limit: Duration,
 ) -> Result<(), String> {
     let has = |flag: &str| fm.flags.iter().any(|f| f == flag);
-    let mut agent = Agent::new(AgentOptions::default());
+    // `SharedArrayBuffer` on every global, as d8 gives it (the lead,
+    // 2026-12-05): the engine's, which Silver gives a cross-origin
+    // isolated page as Chrome does.
+    let mut agent = Agent::new(AgentOptions {
+        shared_memory: true,
+        ..AgentOptions::default()
+    });
     let deadline = Instant::now() + limit;
     agent.set_interrupt(Some(Box::new(move || Instant::now() > deadline)));
     let printed = Rc::new(RefCell::new(Vec::new()));
@@ -603,7 +608,17 @@ fn run_exec(root: &Path, source: &str, limit: Duration) -> (Outcome, Option<Stri
     {
         return (Outcome::NotApplicable, None);
     }
+    // Tests of several agents (`$262.agent`, which runs code on other
+    // threads) wait for the workers of J5 (the lead, 2026-12-05).
+    if source.contains("$262.agent") {
+        return (Outcome::NotApplicable, None);
+    }
     let has = |flag: &str| fm.flags.iter().any(|f| f == flag);
+    // So do tests for an agent that may block (`Atomics.wait`): the
+    // runner's, like a page's main thread, may not.
+    if has("CanBlockIsTrue") {
+        return (Outcome::NotApplicable, None);
+    }
     if has("module") {
         return (Outcome::Fail, Some("modules".to_owned()));
     }

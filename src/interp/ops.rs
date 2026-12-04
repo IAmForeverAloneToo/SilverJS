@@ -718,7 +718,19 @@ impl Agent {
                     Some(b) => {
                         crate::bigint::unmetered(|f| b.to_string_radix(10, f)).unwrap_or_default()
                     }
-                    None => "Symbol()".into(),
+                    // A symbol: `Symbol(description)`.
+                    None => {
+                        let description = match v.as_reference() {
+                            Some((RefKind::Symbol, i)) => self
+                                .heap
+                                .symbols
+                                .get(i)
+                                .and_then(|s| self.string_units(s.description))
+                                .map(|u| String::from_utf16_lossy(&u)),
+                            _ => None,
+                        };
+                        format!("Symbol({})", description.unwrap_or_default())
+                    }
                 },
             },
         }
@@ -866,14 +878,59 @@ impl Agent {
                     self.throw_error(ErrorType::TypeError, messages::set_properties(of, &k))
                 );
             }
+            // PutValue's ToObject, then its `[[Set]]` with the primitive
+            // as the receiver (section 6.2.5.6): a setter on its
+            // prototype's chain runs with the primitive as `this`, a proxy
+            // there is asked; anything else finds no object to write to.
+            // (A string's own `length` and indices are read-only first.)
+            let own = target
+                .as_string()
+                .and_then(|i| self.heap.strings.get(i))
+                .is_some_and(|s| {
+                    key == self.heap.length_key
+                        || matches!(key, PropertyKey::Index(i) if (i as usize) < s.len())
+                });
+            // Where strict code's write fails: a read-only property (the
+            // string's own, or a prototype's), a getter alone, or none.
+            let mut refused = own.then_some(false);
+            if !own && let Some(p) = self.primitive_proto(target).as_object() {
+                match self.heap.set(p, key, value, target) {
+                    SetOutcome::Setter(s) => {
+                        self.vm.accessor_call = true;
+                        return self.call_value(s, target, &[value]).map(|_| ());
+                    }
+                    SetOutcome::Proxy(p) => {
+                        if self.proxy_set(p, key, value, target)? || !strict {
+                            return Ok(());
+                        }
+                    }
+                    _ => refused = self.found_on_chain(p, key),
+                }
+            }
             if strict {
                 let k = self.key_display(key);
                 let kind = self.display_type(target);
-                let text = self.display(target);
-                return Err(self.throw_error(
-                    ErrorType::TypeError,
-                    messages::create_on_primitive(&k, kind, &text),
-                ));
+                let message = match refused {
+                    Some(true) => {
+                        let tag = match kind {
+                            "number" => "Number",
+                            "boolean" => "Boolean",
+                            "string" => "String",
+                            "bigint" => "BigInt",
+                            _ => "Symbol",
+                        };
+                        messages::getter_only(&k, &format!("[object {tag}]"))
+                    }
+                    Some(false) => {
+                        let text = self.display(target);
+                        messages::read_only_primitive(&k, kind, &text)
+                    }
+                    None => {
+                        let text = self.display(target);
+                        messages::create_on_primitive(&k, kind, &text)
+                    }
+                };
+                return Err(self.throw_error(ErrorType::TypeError, message));
             }
             return Ok(());
         };
@@ -889,7 +946,12 @@ impl Agent {
                 if strict {
                     let k = self.key_display(key);
                     let of = self.read_only_display(target);
-                    Err(self.throw_error(ErrorType::TypeError, messages::read_only(&k, &of)))
+                    let message = if self.found_on_chain(o, key) == Some(true) {
+                        messages::getter_only(&k, &of)
+                    } else {
+                        messages::read_only(&k, &of)
+                    };
+                    Err(self.throw_error(ErrorType::TypeError, message))
                 } else {
                     Ok(())
                 }
@@ -919,7 +981,24 @@ impl Agent {
         }
     }
 
+    /// The first property `key` names on `o`'s prototype chain, for a
+    /// write's error: whether it is an accessor (`Some(true)`), a data
+    /// property (`Some(false)`), or none.
+    fn found_on_chain(&self, o: u32, key: PropertyKey) -> Option<bool> {
+        let mut at = Some(o);
+        while let Some(o) = at {
+            if let Some(p) = self.heap.get_own_property(o, key) {
+                return Some(matches!(p, OwnProperty::Accessor { .. }));
+            }
+            at = self.heap.objects.get(o).and_then(|c| c.proto().as_object());
+        }
+        None
+    }
+
     fn display_type(&self, v: Value) -> &'static str {
+        if matches!(v.as_reference(), Some((RefKind::BigInt, _))) {
+            return "bigint";
+        }
         if v.is_number() {
             "number"
         } else if v.as_bool().is_some() {

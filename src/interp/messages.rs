@@ -450,6 +450,16 @@ pub(crate) fn read_only(key: &str, object: &str) -> String {
     format!("Cannot assign to read only property '{key}' of object '{object}'")
 }
 
+/// `Cannot assign to read only property '0' of string 'abc'`.
+pub(crate) fn read_only_primitive(key: &str, kind: &str, value: &str) -> String {
+    format!("Cannot assign to read only property '{key}' of {kind} '{value}'")
+}
+
+/// `Cannot set property x of #<Object> which has only a getter`.
+pub(crate) fn getter_only(key: &str, object: &str) -> String {
+    format!("Cannot set property {key} of {object} which has only a getter")
+}
+
 /// `Cannot create property 'x' on string 'abc'`.
 pub(crate) fn create_on_primitive(key: &str, kind: &str, value: &str) -> String {
     format!("Cannot create property '{key}' on {kind} '{value}'")

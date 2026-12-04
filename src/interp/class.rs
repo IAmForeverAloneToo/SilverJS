@@ -654,6 +654,9 @@ impl Agent {
                 let (home, this) = (self.reg(base, h), self.reg(base, t));
                 let (key, v) = (self.reg(base, k), self.vm.acc);
                 self.set_super(home, this, key, v, strict == 1)?;
+                // An assignment's value is what it stored, not a setter's
+                // result.
+                self.vm.acc = v;
             }
             Op::CheckSuperOnce => {
                 if self.vm.acc != Value::UNINITIALIZED {

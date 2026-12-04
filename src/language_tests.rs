@@ -699,3 +699,86 @@ fn parameter_and_body_scopes_read_as_the_reference_browser_gives_them() {
     let got: Vec<&str> = got.split('\n').collect();
     assert_eq!(got, want);
 }
+
+/// J4.6f (the J4.6 setters probe, Chrome 158): an assignment's value when
+/// the store runs a setter is the value stored; a primitive base's
+/// setters run with the primitive as `this`; and a failed strict write's
+/// message tells a getter alone from a read-only property.
+const SETTERS_PROBE: &str = r#"// SilverJS's J4.6f probe: an assignment's value when the store runs a
+// setter (it is the value stored, never the setter's result), and a
+// primitive base's setters. Each is [label, function]; the page and
+// SilverJS's shell run the same list.
+function err(f) { try { return 'no throw: ' + String(f()); } catch (e) { return e.constructor.name + ': ' + e.message; } }
+var cases = [
+  ['object setter', function () { var o = { set x(v) { return 9; } }; return (o.x = 1); }],
+  ['object setter keyed', function () { var o = { set x(v) { return 9; } }; var k = 'x'; return (o[k] = 2); }],
+  ['class setter', function () { class C { set x(v) { return 9; } } return (new C().x = 3); }],
+  ['static setter', function () { class C { static set x(v) { return 9; } } return (C.x = 4); }],
+  ['super setter', function () { class B { set y(v) { return 9; } } class C extends B { set y(v) { return (super.y = v + 1); } } var r = []; var c = new C(); r.push(c.y = 5); return r.join(); }],
+  ['inherited setter', function () { var p = { set x(v) { return 9; } }; var o = Object.create(p); return (o.x = 6); }],
+  ['chained', function () { var o = { set x(v) { this._x = v * 2; return 9; } }; var a = o.x = 7; return a + ',' + o._x; }],
+  ['proxy set trap', function () { var p = new Proxy({}, { set() { return true; } }); return (p.x = 8); }],
+  ['global setter', function () { Object.defineProperty(globalThis, 'gsetJ46f', { set: function (v) {}, configurable: true }); var r = (gsetJ46f = 10); delete globalThis.gsetJ46f; return r; }],
+  ['eval global setter', function () { Object.defineProperty(globalThis, 'gsetJ46f', { set: function (v) {}, configurable: true }); var r = (0, eval)('gsetJ46f = 10'); delete globalThis.gsetJ46f; return r; }],
+  ['with setter', function () { return (0, eval)('var o = { set x(v) {} }; with (o) { x = 11; }'); }],
+  ['compound with setter', function () { var o = { get x() { return 1; }, set x(v) { return 9; } }; return (o.x += 12); }],
+  ['logical with setter', function () { var o = { get x() { return 0; }, set x(v) { return 9; } }; return (o.x ||= 13); }],
+  ['increment with setter', function () { var o = { get x() { return 1; }, set x(v) { return 9; } }; return [o.x++, ++o.x].join(); }],
+  ['number proto setter', function () { var seen = []; Object.defineProperty(Number.prototype, 'j46f', { set: function (v) { seen.push(typeof this + ':' + v); }, configurable: true }); var r = (5).j46f = 14; delete Number.prototype.j46f; return r + ' ' + seen.join(); }],
+  ['number proto setter strict', function () { var seen = []; Object.defineProperty(Number.prototype, 'j46f', { set: function (v) { 'use strict'; seen.push(typeof this + ':' + v); }, configurable: true }); var r = (function () { 'use strict'; return (6).j46f = 15; })(); delete Number.prototype.j46f; return r + ' ' + seen.join(); }],
+  ['string proto setter', function () { var seen = []; Object.defineProperty(String.prototype, 'j46f', { set: function (v) { 'use strict'; seen.push(this + v); }, configurable: true }); 'ab'.j46f = 'c'; delete String.prototype.j46f; return seen.join(); }],
+  ['primitive no setter strict', function () { return err(function () { 'use strict'; (7).j46g = 1; }); }],
+  ['primitive getter only strict', function () { Object.defineProperty(Number.prototype, 'j46h', { get: function () { return 1; }, configurable: true }); var r = err(function () { 'use strict'; (8).j46h = 1; }); delete Number.prototype.j46h; return r; }],
+  ['primitive no setter sloppy', function () { return err(function () { var r = ((9).j46g = 16); return r + ' ' + (9).j46g; }); }],
+  ['string index strict', function () { return err(function () { 'use strict'; 'abc'[0] = 'x'; }); }],
+  ['string length strict', function () { return err(function () { 'use strict'; 'abc'.length = 1; }); }],
+  ['primitive read-only proto strict', function () { Object.defineProperty(Number.prototype, 'j46i', { value: 1, writable: false, configurable: true }); var r = err(function () { 'use strict'; (8).j46i = 1; }); delete Number.prototype.j46i; return r; }],
+  ['object getter only strict', function () { return err(function () { 'use strict'; var o = { get x() { return 1; } }; o.x = 2; }); }],
+  ['inherited getter only strict', function () { return err(function () { 'use strict'; var o = Object.create({ get x() { return 1; } }); o.x = 2; }); }],
+  ['class getter only strict', function () { return err(function () { class C { get x() { return 1; } } new C().x = 2; }); }],
+  ['object read-only strict', function () { return err(function () { 'use strict'; var o = Object.freeze({ x: 1 }); o.x = 2; }); }],
+  ['bigint no setter strict', function () { return err(function () { 'use strict'; (1n).j46g = 1; }); }],
+  ['symbol no setter strict', function () { return err(function () { 'use strict'; Symbol.iterator.j46g = 1; }); }],
+  ['getter only sloppy', function () { var o = { get x() { return 1; } }; return err(function () { return (o.x = 2) + ' ' + o.x; }); }],
+];
+function run() { return cases.map(function (c) { var r; try { r = c[1](); } catch (e) { r = 'threw ' + e; } return c[0] + ': ' + r; }); }
+run().join('\n')"#;
+
+#[test]
+fn assignments_through_setters_read_as_the_reference_browser_gives_them() {
+    let want = [
+        r#"object setter: 1"#,
+        r#"object setter keyed: 2"#,
+        r#"class setter: 3"#,
+        r#"static setter: 4"#,
+        r#"super setter: 5"#,
+        r#"inherited setter: 6"#,
+        r#"chained: 7,14"#,
+        r#"proxy set trap: 8"#,
+        r#"global setter: 10"#,
+        r#"eval global setter: 10"#,
+        r#"with setter: 11"#,
+        r#"compound with setter: 13"#,
+        r#"logical with setter: 13"#,
+        r#"increment with setter: 1,2"#,
+        r#"number proto setter: 14 object:14"#,
+        r#"number proto setter strict: 15 number:15"#,
+        r#"string proto setter: abc"#,
+        r#"primitive no setter strict: TypeError: Cannot create property 'j46g' on number '7'"#,
+        r#"primitive getter only strict: TypeError: Cannot set property j46h of [object Number] which has only a getter"#,
+        r#"primitive no setter sloppy: no throw: 16 undefined"#,
+        r#"string index strict: TypeError: Cannot assign to read only property '0' of string 'abc'"#,
+        r#"string length strict: TypeError: Cannot assign to read only property 'length' of string 'abc'"#,
+        r#"primitive read-only proto strict: TypeError: Cannot assign to read only property 'j46i' of number '8'"#,
+        r#"object getter only strict: TypeError: Cannot set property x of #<Object> which has only a getter"#,
+        r#"inherited getter only strict: TypeError: Cannot set property x of #<Object> which has only a getter"#,
+        r#"class getter only strict: no throw: undefined"#,
+        r#"object read-only strict: TypeError: Cannot assign to read only property 'x' of object '#<Object>'"#,
+        r#"bigint no setter strict: TypeError: Cannot create property 'j46g' on bigint '1'"#,
+        r#"symbol no setter strict: TypeError: Cannot create property 'j46g' on symbol 'Symbol(Symbol.iterator)'"#,
+        r#"getter only sloppy: no throw: 2 1"#,
+    ];
+    let got = run(SETTERS_PROBE);
+    let got: Vec<&str> = got.split('\n').collect();
+    assert_eq!(got, want);
+}

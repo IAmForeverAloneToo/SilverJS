@@ -1484,6 +1484,9 @@ impl Agent {
                         let key = self.key_constant(u, fi, k);
                         let v = self.vm.acc;
                         tri!(self.global_set(key, v, strict), start);
+                        // A setter run by the store leaves its own result
+                        // here: an assignment's value is what it stored.
+                        self.vm.acc = v;
                     }
                     Op::InitGlobalLexical => {
                         let k = r.u();
@@ -1510,6 +1513,9 @@ impl Agent {
                         let context = self.top().context;
                         let v = self.vm.acc;
                         tri!(self.dynamic_set(context, key, v, strict), start);
+                        // A setter run by the store leaves its own result
+                        // here: an assignment's value is what it stored.
+                        self.vm.acc = v;
                     }
                     Op::StaDynamicPast => {
                         let (k, out) = (r.u(), r.u());
@@ -1526,6 +1532,9 @@ impl Agent {
                         }
                         let v = self.vm.acc;
                         tri!(self.dynamic_set(context, key, v, strict), start);
+                        // A setter run by the store leaves its own result
+                        // here: an assignment's value is what it stored.
+                        self.vm.acc = v;
                     }
                     Op::DeleteName => {
                         let k = r.u();
@@ -1677,6 +1686,9 @@ impl Agent {
                         let target = self.reg(base, o);
                         let v = self.vm.acc;
                         tri!(self.set_value(target, key, v, strict), start);
+                        // A setter run by the store leaves its own result
+                        // here: an assignment's value is what it stored.
+                        self.vm.acc = v;
                     }
                     Op::SetKeyed => {
                         let (o, k, _ic) = (r.u(), r.u(), r.u());
@@ -1684,6 +1696,9 @@ impl Agent {
                         let kv = self.reg(base, k);
                         let v = self.vm.acc;
                         tri!(self.set_keyed(target, kv, v, strict), start);
+                        // A setter run by the store leaves its own result
+                        // here: an assignment's value is what it stored.
+                        self.vm.acc = v;
                     }
                     Op::DefineField => {
                         let (o, k) = (r.u(), r.u());
