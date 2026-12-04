@@ -975,7 +975,12 @@ impl Agent {
                     Ok(())
                 } else {
                     let k = self.key_display(key);
-                    Err(self.throw_error(ErrorType::TypeError, messages::proxy_set_false(&k)))
+                    let message = if self.namespace_module(p).is_some() {
+                        messages::assign_to_property(&k, "[object Module]")
+                    } else {
+                        messages::proxy_set_false(&k)
+                    };
+                    Err(self.throw_error(ErrorType::TypeError, message))
                 }
             }
         }
@@ -1076,7 +1081,9 @@ impl Agent {
         let done = self.o_delete(o, key)?;
         if !done && strict {
             let k = self.key_display(key);
-            let text = if self.is_proxy(o) {
+            let text = if self.namespace_module(o).is_some() {
+                messages::cannot_delete(&k, "[object Module]")
+            } else if self.is_proxy(o) {
                 messages::proxy_delete_false(&k)
             } else {
                 messages::cannot_delete(&k, "#<Object>")
@@ -1331,7 +1338,8 @@ impl Agent {
     ) -> Res<Value> {
         match self.find_dynamic(context, key)? {
             Some(Found::Slot(env, slot)) => {
-                let v = self.slot(Some(env), slot);
+                // An import's slot: read through its reference.
+                let v = self.deref_import(self.slot(Some(env), slot));
                 if v == Value::UNINITIALIZED {
                     let name = self.key_display(key);
                     return Err(self.throw_error(
@@ -1358,7 +1366,8 @@ impl Agent {
             Some(Found::With(object)) => Ok((self.get_value(object, key)?, object)),
             Some(Found::Vars(object)) => Ok((self.get_value(object, key)?, Value::UNDEFINED)),
             Some(Found::Slot(env, slot)) => {
-                let v = self.slot(Some(env), slot);
+                // An import's slot: read through its reference.
+                let v = self.deref_import(self.slot(Some(env), slot));
                 if v == Value::UNINITIALIZED {
                     let name = self.key_display(key);
                     return Err(self.throw_error(

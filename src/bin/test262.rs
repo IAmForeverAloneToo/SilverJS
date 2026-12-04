@@ -47,7 +47,7 @@ use silverjs::agent::{
 };
 use silverjs::compiler::CompileError;
 use silverjs::parser::{Goal, parse_with_stack};
-use silverjs::{ErrorKind, JsResult, Thrown};
+use silverjs::{ErrorKind, JsResult, PromiseState, Thrown};
 
 /// The Test262 revision the expectations are measured on.
 const REVISION: &str = "2e58f87d8350ad51224617a041c6e041d52f8444";
@@ -510,8 +510,104 @@ fn install_host<'s>(
 }
 
 /// Runs a test in one mode: a fresh agent, the harness, then the test.
+/// A module test's module, its fixtures loaded as it asks for them (the
+/// runner is the host: the engine reads no file): whether it ended as its
+/// negative phase wants (`Ok(true)`), or ran through (`Ok(false)`).
+fn run_module_test(
+    scope: &mut Scope<'_>,
+    root: &Path,
+    test: &str,
+    source: &str,
+    negative: Option<&str>,
+    want: &str,
+) -> Result<bool, String> {
+    let url = root.join(test).to_string_lossy().replace('\\', "/");
+    fn ended<'s>(
+        scope: &mut Scope<'s>,
+        e: Local<'s>,
+        at: Option<&str>,
+        want: &str,
+        phases: &[&str],
+    ) -> bool {
+        at.is_some_and(|p| phases.contains(&p))
+            && constructor_name(scope, e).as_deref() == Some(want)
+    }
+    let m = match scope.compile_module(source, &url) {
+        Ok(m) => m,
+        Err(Thrown::Value(e)) => {
+            if ended(scope, e, negative, want, &["parse", "early"]) {
+                return Ok(true);
+            }
+            return Err(format!("test: threw {}", describe(scope, e)));
+        }
+        Err(Thrown::Terminated) => return Err("timeout".to_owned()),
+    };
+    let mut made: Vec<(String, Local<'_>)> = vec![(url.clone(), m)];
+    let linked = scope.link_module(m, |scope, referrer, request| {
+        let base = scope.module_url(referrer);
+        let path = resolve_specifier(&base, &request.specifier);
+        if let Some((_, m)) = made.iter().find(|(p, _)| *p == path) {
+            return Ok(*m);
+        }
+        if !request.attributes.is_empty() {
+            let e =
+                scope.new_error(ErrorKind::TypeError, "import attributes are not loaded yet")?;
+            return Err(Thrown::Value(e));
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            let e = scope.new_error(ErrorKind::TypeError, &format!("no module at {path}"))?;
+            return Err(Thrown::Value(e));
+        };
+        let m = scope.compile_module(&text, &path)?;
+        made.push((path, m));
+        Ok(m)
+    });
+    match linked {
+        Ok(()) => {}
+        Err(Thrown::Value(e)) => {
+            if ended(scope, e, negative, want, &["resolution", "parse", "early"]) {
+                return Ok(true);
+            }
+            return Err(format!("test: did not link: {}", describe(scope, e)));
+        }
+        Err(Thrown::Terminated) => return Err("timeout".to_owned()),
+    }
+    let p = match scope.evaluate_module(m) {
+        Ok(p) => p,
+        Err(Thrown::Value(e)) => return Err(format!("test: threw {}", describe(scope, e))),
+        Err(Thrown::Terminated) => return Err("timeout".to_owned()),
+    };
+    match scope.promise_state(p) {
+        Some((PromiseState::Rejected, e)) => {
+            if ended(scope, e, negative, want, &["runtime"]) {
+                return Ok(true);
+            }
+            Err(format!("test: threw {}", describe(scope, e)))
+        }
+        _ => Ok(false),
+    }
+}
+
+/// A module specifier resolved against its importer's URL (a path
+/// here): relative to the importer's directory, `.` and `..` taken out.
+fn resolve_specifier(base: &str, specifier: &str) -> String {
+    let mut parts: Vec<&str> = base.split('/').collect();
+    parts.pop();
+    for p in specifier.split('/') {
+        match p {
+            "." | "" => {}
+            ".." => {
+                parts.pop();
+            }
+            p => parts.push(p),
+        }
+    }
+    parts.join("/")
+}
+
 fn run_mode(
     root: &Path,
+    test_path: &str,
     fm: &FrontMatter,
     source: &str,
     strict: bool,
@@ -557,6 +653,15 @@ fn run_mode(
         let last = scripts.len() - 1;
         for (i, (name, text)) in scripts.iter().enumerate() {
             let is_test = i == last;
+            if is_test && has("module") {
+                let done = scope.nested(|scope| {
+                    run_module_test(scope, root, test_path, source, negative, want)
+                })?;
+                if done {
+                    return Ok(());
+                }
+                break;
+            }
             let done = scope.nested(|scope| match scope.run_script(text) {
                 Err(CompileError::Unsupported { feature, .. }) => {
                     Err(format!("unsupported: {feature}"))
@@ -599,7 +704,7 @@ fn run_mode(
 }
 
 /// Runs a test, in each mode its flags ask for.
-fn run_exec(root: &Path, source: &str, limit: Duration) -> (Outcome, Option<String>) {
+fn run_exec(root: &Path, test: &str, source: &str, limit: Duration) -> (Outcome, Option<String>) {
     let fm = front_matter(source);
     if fm
         .features
@@ -619,18 +724,16 @@ fn run_exec(root: &Path, source: &str, limit: Duration) -> (Outcome, Option<Stri
     if has("CanBlockIsTrue") {
         return (Outcome::NotApplicable, None);
     }
-    if has("module") {
-        return (Outcome::Fail, Some("modules".to_owned()));
-    }
     let mut modes = Vec::new();
-    if has("raw") || !has("onlyStrict") {
+    // A module's code is strict: it runs once, in the first mode.
+    if has("module") || has("raw") || !has("onlyStrict") {
         modes.push(false);
     }
-    if !has("raw") && !has("noStrict") {
+    if !has("raw") && !has("noStrict") && !has("module") {
         modes.push(true);
     }
     for strict in modes {
-        if let Err(e) = run_mode(root, &fm, source, strict, limit) {
+        if let Err(e) = run_mode(root, test, &fm, source, strict, limit) {
             let mode = if strict { "strict" } else { "sloppy" };
             return (Outcome::Fail, Some(format!("{mode}: {e}")));
         }
@@ -774,7 +877,7 @@ fn work(shared: &Shared, worker: usize) {
             *slot = Some((i, Instant::now()));
         }
         let (outcome, detail) = match std::fs::read_to_string(shared.root.join(test)) {
-            Ok(source) if shared.execute => run_exec(&shared.root, &source, time_limit(test)),
+            Ok(source) if shared.execute => run_exec(&shared.root, test, &source, time_limit(test)),
             Ok(source) => run_test(&source),
             Err(e) => (Outcome::Fail, Some(format!("unreadable: {e}"))),
         };

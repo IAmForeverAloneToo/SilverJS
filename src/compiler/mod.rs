@@ -206,6 +206,41 @@ pub struct CompiledUnit {
     /// The window of the source's lone surrogates' stand-ins, when it was
     /// made from a JavaScript string that has some (`source_units`).
     pub stand_ins: Option<u32>,
+    /// A module's static record, for the agent to link.
+    pub module: Option<ModuleInfo>,
+}
+
+/// A module request: its specifier and its import attributes (key,
+/// value).
+pub type ModuleRequestText = (Box<[u16]>, Vec<(Box<[u16]>, Box<[u16]>)>);
+/// An import: its request, the name imported (`None`: the namespace) and
+/// the slot of its binding.
+pub type ImportEntry = (u32, Option<Box<[u16]>>, u32);
+/// A re-export: its name, its request and the name imported (`None` for
+/// `export * as`).
+pub type IndirectExport = (Box<[u16]>, u32, Option<Box<[u16]>>);
+
+/// A module's static record (section 16.2.1.6): its requests, imports
+/// and exports, each binding by its slot in the module's environment.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ModuleInfo {
+    /// The scope of its environment.
+    pub scope: u32,
+    /// Its requests in source order: a specifier and its attributes.
+    pub requests: Vec<ModuleRequestText>,
+    /// Its imports: the request, the name imported (`None`: the
+    /// namespace) and the slot of the binding.
+    pub imports: Vec<ImportEntry>,
+    /// The names it exports from bindings of its own: (name, slot).
+    pub local_exports: Vec<(Box<[u16]>, u32)>,
+    /// The names it re-exports: (name, request, the name imported;
+    /// `None` for `export * as`).
+    pub indirect_exports: Vec<IndirectExport>,
+    /// `export * from`: the requests.
+    pub star_exports: Vec<u32>,
+    /// Its function declarations, made when it is linked: (slot,
+    /// function).
+    pub functions: Vec<(u32, u32)>,
 }
 
 /// Parses and compiles `source` within [`DEFAULT_STACK_BUDGET`] of the
@@ -277,14 +312,11 @@ pub fn compile_program(
     source: &str,
     stack_budget: usize,
 ) -> Result<CompiledUnit, CompileError> {
-    if program.module {
-        return Err(CompileError::Unsupported {
-            feature: "modules",
-            start: program.span.start,
-            end: program.span.end,
-        });
-    }
-    let analysis = scope::analyze(program);
+    let analysis = if program.module {
+        scope::analyze_module(program)
+    } else {
+        scope::analyze(program)
+    };
     codegen::generate(program, &analysis, source, stack_budget)
 }
 
@@ -413,7 +445,7 @@ fn idx_kind(op: Op, i: usize) -> IdxKind {
             Op::CheckTdzRegister | Op::DefineField | Op::GetNamed | Op::SetNamed | Op::CreateRegExp,
             1,
         )
-        | (Op::CheckTdzSlot, 2)
+        | (Op::CheckTdzSlot | Op::LdaImport, 2)
         | (Op::RequireObjectCoercible, 0) => IdxKind::Name,
         (Op::LdaGlobal | Op::LdaGlobalTypeof | Op::StaGlobal | Op::GetKeyed, 1)
         | (Op::GetNamed | Op::SetNamed | Op::SetKeyed, 2)

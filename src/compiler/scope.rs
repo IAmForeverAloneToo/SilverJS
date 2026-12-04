@@ -18,8 +18,9 @@
 use std::collections::HashMap;
 
 use crate::ast::{
-    AssignTarget, Body, ClassId, Expr, ExprId, ForHead, ForInit, FuncId, FuncKind, MemberProp, Pat,
-    PatId, Program, PropKey, Spreadable, Stmt, StmtId, VarDecl, VarKind,
+    AssignTarget, Body, ClassId, ExportDecl, Expr, ExprId, ForHead, ForInit, FuncId, FuncKind,
+    ImportAttribute, ImportDecl, ImportSpec, MemberProp, ModuleString, Pat, PatId, Program,
+    PropKey, Spreadable, Stmt, StmtId, VarDecl, VarKind,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -49,6 +50,9 @@ pub(crate) enum ScopeKind {
     /// Eval code's top level: its own scope, whose `var`s and functions
     /// are its caller's when it is sloppy.
     Eval,
+    /// A module's top level: every binding in its environment, where
+    /// the modules that import from it read them.
+    Module,
     Function {
         arrow: bool,
     },
@@ -92,6 +96,12 @@ pub(crate) enum BindingKind {
     /// A class's private name (`#x`): made when the class is, before
     /// anything in it can read it.
     Private,
+    /// A module's import of another module's binding: its slot holds a
+    /// reference to that binding, read through it (immutable).
+    Import,
+    /// A module's import of another module's namespace object: set when
+    /// the module is linked (immutable).
+    ImportNamespace,
 }
 
 impl Binding {
@@ -193,6 +203,29 @@ pub(crate) struct Analysis {
     /// of their function or script (Annex B.3.2): set to the block's
     /// binding where the declaration stands.
     pub annex_b: std::collections::HashSet<FuncId>,
+    /// A module's requests, imports and exports.
+    pub module: Option<ModuleShape>,
+}
+
+/// A specifier and its import attributes (key, value), sorted by key.
+pub(crate) type Request = (ModuleString, Vec<(ModuleString, ModuleString)>);
+
+/// What a module asks for and gives, as ParseModule finds it (section
+/// 16.2.1.6.1), with local names for the code generator to place.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ModuleShape {
+    /// Its requests in source order, each once.
+    pub requests: Vec<Request>,
+    /// An import: its request, the name imported (`None`: the module's
+    /// namespace) and the local binding.
+    pub imports: Vec<(u32, Option<ModuleString>, Box<str>)>,
+    /// A name exported from a local binding: (exported, local).
+    pub locals: Vec<(ModuleString, Box<str>)>,
+    /// A name re-exported from a request: (exported, request, the name
+    /// imported; `None` for `export * as ns`).
+    pub indirect: Vec<(ModuleString, u32, Option<ModuleString>)>,
+    /// `export * from`: its requests.
+    pub stars: Vec<u32>,
 }
 
 /// Where a name resolves, from a scope.
@@ -348,7 +381,14 @@ impl Analysis {
             .scopes
             .first()
             .is_some_and(|s| s.kind == ScopeKind::Eval);
-        if name == "this" && !eval {
+        let module = self
+            .scopes
+            .first()
+            .is_some_and(|s| s.kind == ScopeKind::Module);
+        if name == "this" && module {
+            // A module's `this`: undefined, its frame's.
+            none(Place::Intrinsic)
+        } else if name == "this" && !eval {
             none(Place::GlobalThis)
         } else if special && !(eval && matches!(name, "%home" | "%fn")) {
             // Eval code's `this` and `new.target`: its caller's, which
@@ -407,6 +447,11 @@ pub(crate) fn analyze_eval(program: &Program) -> Analysis {
     analyze_as(program, ScopeKind::Eval)
 }
 
+/// Analyzes a module.
+pub(crate) fn analyze_module(program: &Program) -> Analysis {
+    analyze_as(program, ScopeKind::Module)
+}
+
 fn analyze_as(program: &Program, top_kind: ScopeKind) -> Analysis {
     let mut w = Walker {
         program,
@@ -429,6 +474,9 @@ fn analyze_as(program: &Program, top_kind: ScopeKind) -> Analysis {
         derived: false,
     });
     let top = w.new_scope(top_kind, None, 0, ScopeKey::Program);
+    if top_kind == ScopeKind::Module {
+        w.a.module = Some(ModuleShape::default());
+    }
     w.current.push(top);
     w.push_stmts(&program.body);
     w.run();
@@ -557,6 +605,7 @@ impl<'a> Walker<'a> {
                 (
                     ScopeKind::Script
                     | ScopeKind::Eval
+                    | ScopeKind::Module
                     | ScopeKind::Function { .. }
                     | ScopeKind::Body,
                     _,
@@ -614,6 +663,152 @@ impl<'a> Walker<'a> {
             }
             self.work
                 .push(Item::Pat(d.target, Target::Declare(kind, end, None)));
+        }
+    }
+
+    /// A module request's index: `source` with `attributes`, each request
+    /// once (ModuleRequestsEqual: the same specifier and attributes).
+    fn request(&mut self, source: &ModuleString, attributes: &[ImportAttribute]) -> u32 {
+        let mut attrs: Vec<(ModuleString, ModuleString)> = attributes
+            .iter()
+            .map(|a| (a.key.clone(), a.value.clone()))
+            .collect();
+        attrs.sort();
+        let Some(m) = self.a.module.as_mut() else {
+            return 0;
+        };
+        let request = (source.clone(), attrs);
+        let i = match m.requests.iter().position(|r| *r == request) {
+            Some(i) => i,
+            None => {
+                m.requests.push(request);
+                m.requests.len() - 1
+            }
+        };
+        u32::try_from(i).unwrap_or(u32::MAX)
+    }
+
+    /// An import declaration: its bindings, in the module's scope, each a
+    /// reference to what it imports.
+    fn import_decl(&mut self, decl: &ImportDecl) {
+        let request = self.request(&decl.source, &decl.attributes);
+        let top = self.cur();
+        for spec in &decl.specs {
+            let (name, local, kind) = match spec {
+                ImportSpec::Default(id) => (Some(utf16("default")), &id.name, BindingKind::Import),
+                ImportSpec::Namespace(id) => (None, &id.name, BindingKind::ImportNamespace),
+                ImportSpec::Named { name, local } => {
+                    (Some(name.clone()), &local.name, BindingKind::Import)
+                }
+            };
+            self.declare(top, local, kind, 0, None, None);
+            if let Some(m) = self.a.module.as_mut() {
+                m.imports.push((request, name, local.as_ref().into()));
+            }
+        }
+    }
+
+    /// An export declaration: what it declares, as any declaration, and
+    /// what it exports.
+    fn export_decl(&mut self, decl: &ExportDecl, end: u32) {
+        let ast = &self.program.ast;
+        let top = self.cur();
+        let mut locals: Vec<(ModuleString, Box<str>)> = Vec::new();
+        match decl {
+            ExportDecl::Decl(s) => {
+                let mut names = Vec::new();
+                match &ast.stmt(*s).kind {
+                    Stmt::Var(v) => {
+                        for d in &v.decls {
+                            bound_names(ast, d.target, &mut names);
+                        }
+                    }
+                    Stmt::Function(f) => {
+                        names.extend(ast.func(*f).name.iter().map(|n| n.name.clone()))
+                    }
+                    Stmt::Class(c) => {
+                        names.extend(ast.class(*c).name.iter().map(|n| n.name.clone()))
+                    }
+                    _ => {}
+                }
+                for n in names {
+                    locals.push((utf16(&n), n.as_ref().into()));
+                }
+                self.work.push(Item::Stmt(*s));
+            }
+            ExportDecl::DefaultDecl(s) => match &ast.stmt(*s).kind {
+                Stmt::Function(f) => match &ast.func(*f).name {
+                    Some(n) => {
+                        locals.push((utf16("default"), n.name.as_ref().into()));
+                        self.work.push(Item::Stmt(*s));
+                    }
+                    None => {
+                        let f = *f;
+                        self.declare(top, DEFAULT, BindingKind::Function, 0, None, Some(f));
+                        locals.push((utf16("default"), DEFAULT.into()));
+                        self.work.push(Item::Func(f, false));
+                    }
+                },
+                Stmt::Class(c) => match &ast.class(*c).name {
+                    Some(n) => {
+                        locals.push((utf16("default"), n.name.as_ref().into()));
+                        self.work.push(Item::Stmt(*s));
+                    }
+                    None => {
+                        let c = *c;
+                        self.declare(top, DEFAULT, BindingKind::Class, end, None, None);
+                        locals.push((utf16("default"), DEFAULT.into()));
+                        self.work.push(Item::Class(c));
+                    }
+                },
+                _ => self.work.push(Item::Stmt(*s)),
+            },
+            ExportDecl::DefaultExpr(e) => {
+                self.declare(top, DEFAULT, BindingKind::Let, end, None, None);
+                locals.push((utf16("default"), DEFAULT.into()));
+                self.work.push(Item::Expr(*e));
+            }
+            ExportDecl::Named {
+                specs,
+                source: None,
+                ..
+            } => {
+                for spec in specs {
+                    let local: Box<str> = String::from_utf16_lossy(&spec.local).into();
+                    // Its binding is resolved as any reference is.
+                    self.refs.push((top, local.as_ref().into()));
+                    locals.push((spec.exported.clone(), local));
+                }
+            }
+            ExportDecl::Named {
+                specs,
+                source: Some(source),
+                attributes,
+            } => {
+                let request = self.request(source, attributes);
+                if let Some(m) = self.a.module.as_mut() {
+                    for spec in specs {
+                        m.indirect
+                            .push((spec.exported.clone(), request, Some(spec.local.clone())));
+                    }
+                }
+            }
+            ExportDecl::All {
+                exported,
+                source,
+                attributes,
+            } => {
+                let request = self.request(source, attributes);
+                if let Some(m) = self.a.module.as_mut() {
+                    match exported {
+                        Some(n) => m.indirect.push((n.clone(), request, None)),
+                        None => m.stars.push(request),
+                    }
+                }
+            }
+        }
+        if let Some(m) = self.a.module.as_mut() {
+            m.locals.extend(locals);
         }
     }
 
@@ -860,8 +1055,8 @@ impl<'a> Walker<'a> {
                 self.work.push(Item::Enter(s));
                 self.work.push(Item::Expr(*object));
             }
-            // Modules are refused before the analysis.
-            Stmt::Import(_) | Stmt::Export(_) => {}
+            Stmt::Import(decl) => self.import_decl(decl),
+            Stmt::Export(decl) => self.export_decl(decl, end),
         }
     }
 
@@ -1272,7 +1467,10 @@ impl<'a> Walker<'a> {
             };
             for bi in 0..self.a.scopes[si].bindings.len() {
                 let b = &self.a.scopes[si].bindings[bi];
-                let (bkind, captured, param) = (b.kind, b.captured, b.param);
+                // A module's bindings are all in its environment: other
+                // modules read them there.
+                let captured = b.captured || kind == ScopeKind::Module;
+                let (bkind, param) = (b.kind, b.param);
                 let starts_uninit = bkind.lexical() || b.param_tdz();
                 let loc =
                     if sloppy_eval && matches!(bkind, BindingKind::Var | BindingKind::Function) {
@@ -1292,7 +1490,9 @@ impl<'a> Walker<'a> {
                         let slots = &mut self.a.scopes[home].slots;
                         let slot = u32::try_from(slots.len()).unwrap_or(u32::MAX);
                         let constant = match bkind {
-                            BindingKind::Const => 1,
+                            BindingKind::Const
+                            | BindingKind::Import
+                            | BindingKind::ImportNamespace => 1,
                             BindingKind::FuncSelf => 2,
                             _ => 0,
                         };
@@ -1310,6 +1510,33 @@ impl<'a> Walker<'a> {
         }
         for s in &mut self.a.scopes {
             s.has_env = !s.slots.is_empty() || s.has_eval || s.kind == ScopeKind::With;
+        }
+    }
+}
+
+/// The binding of `export default` that is not a declaration's name (no
+/// identifier can spell it).
+pub(crate) const DEFAULT: &str = "*default*";
+
+fn utf16(s: &str) -> ModuleString {
+    s.encode_utf16().collect()
+}
+
+/// The names a pattern binds, in order (BoundNames).
+fn bound_names(ast: &crate::ast::Ast, p: PatId, out: &mut Vec<crate::ast::Name>) {
+    let mut work = vec![p];
+    while let Some(p) = work.pop() {
+        match &ast.pat(p).kind {
+            Pat::Ident(i) => out.push(i.name.clone()),
+            Pat::Expr(_) => {}
+            Pat::Object { props, rest } => {
+                work.extend(rest.iter().copied());
+                work.extend(props.iter().rev().map(|p| p.value.target));
+            }
+            Pat::Array { elems, rest } => {
+                work.extend(rest.iter().copied());
+                work.extend(elems.iter().rev().flatten().map(|e| e.target));
+            }
         }
     }
 }

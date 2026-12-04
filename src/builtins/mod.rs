@@ -796,7 +796,10 @@ impl Agent {
         };
         if done {
             Ok(())
-        } else if o.as_object().is_some_and(|i| self.is_proxy(i)) {
+        } else if o
+            .as_object()
+            .is_some_and(|i| self.is_proxy(i) && self.namespace_module(i).is_none())
+        {
             let k = self.key_display(key);
             Err(self.type_error(messages::proxy_define_false(&k)))
         } else if let Some(i) = o.as_object()
@@ -818,7 +821,10 @@ impl Agent {
         };
         if done {
             Ok(())
-        } else if o.as_object().is_some_and(|i| self.is_proxy(i)) {
+        } else if o
+            .as_object()
+            .is_some_and(|i| self.is_proxy(i) && self.namespace_module(i).is_none())
+        {
             let k = self.key_display(key);
             Err(self.type_error(messages::proxy_delete_false(&k)))
         } else {
@@ -876,6 +882,9 @@ impl Agent {
                 .map(|u| String::from_utf16_lossy(&u))
         };
         let kind = self.heap.objects.get(o).map(|c| c.kind());
+        if kind == Some(ObjectKind::ModuleNamespace) {
+            return "[object Module]".into();
+        }
         if kind == Some(ObjectKind::Error) {
             let name = text(self.data_property(o, r.name_key)).unwrap_or_else(|| "Error".into());
             let message = text(self.data_property(o, r.message_key)).unwrap_or_default();

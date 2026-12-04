@@ -258,6 +258,132 @@ impl<'a> Scope<'a> {
         let v = self.lift(r)?;
         Ok(self.local_of(v))
     }
+
+    // Modules (design section 1.10): the embedder decides what each
+    // specifier names and fetches it; the engine never resolves one or
+    // reads a file.
+
+    /// Compiles `source` as a module named `url`: its record, its
+    /// requests not yet given modules. A syntax error is thrown.
+    pub fn compile_module(&mut self, source: &str, url: &str) -> JsResult<'a, Local<'a>> {
+        let r = self.agent_mut().compile_module(source, url);
+        let v = self.lift(r)?;
+        Ok(self.local_of(v))
+    }
+
+    /// The URL a module was compiled with; empty for a value that is not
+    /// one.
+    pub fn module_url(&mut self, module: Local<'_>) -> String {
+        let m = self.value_of(module);
+        self.agent_mut().module_url(m)
+    }
+
+    /// A module's requests, in source order: each specifier with its
+    /// import attributes.
+    pub fn module_requests(&mut self, module: Local<'_>) -> Vec<ModuleRequest> {
+        let m = self.value_of(module);
+        self.agent_mut()
+            .module_requests(m)
+            .into_iter()
+            .map(|(specifier, attributes)| ModuleRequest {
+                specifier,
+                attributes,
+            })
+            .collect()
+    }
+
+    /// Links a module (section 16.2.1.5.1) once every module it reaches
+    /// has its requests given: each request not given yet goes to
+    /// `resolve` with the module asking, which answers with the module it
+    /// names (one compiled with [`Scope::compile_module`]; the same one
+    /// for the same request, as the embedder's module map keeps them) or
+    /// throws. A module that does not resolve what it imports throws a
+    /// SyntaxError.
+    pub fn link_module<F>(&mut self, module: Local<'a>, mut resolve: F) -> JsResult<'a, ()>
+    where
+        F: FnMut(&mut Scope<'a>, Local<'a>, &ModuleRequest) -> JsResult<'a, Local<'a>>,
+    {
+        let mut work = vec![module];
+        let mut seen: Vec<Value> = Vec::new();
+        while let Some(m) = work.pop() {
+            let mv = self.value_of(m);
+            if seen.contains(&mv) {
+                continue;
+            }
+            seen.push(mv);
+            for (i, request) in self.module_requests(m).iter().enumerate() {
+                let given = self.agent_mut().module_loaded(mv, i);
+                let target = if self.agent_mut().is_module(given) {
+                    self.local_of(given)
+                } else {
+                    let t = resolve(self, m, request)?;
+                    let tv = self.value_of(t);
+                    if !self.agent_mut().is_module(tv) {
+                        let e =
+                            self.new_error(ErrorKind::TypeError, "The resolver gave no module")?;
+                        return Err(Thrown::Value(e));
+                    }
+                    self.agent_mut().set_module_loaded(mv, i, tv);
+                    t
+                };
+                work.push(target);
+            }
+        }
+        let mv = self.value_of(module);
+        let r = self.agent_mut().link_module(mv);
+        self.lift(r)
+    }
+
+    /// Evaluates a linked module and what it reaches, each once, then
+    /// runs the jobs that queued: a promise of its evaluation.
+    pub fn evaluate_module(&mut self, module: Local<'_>) -> JsResult<'a, Local<'a>> {
+        let m = self.value_of(module);
+        let agent = self.agent_mut();
+        let r = agent.evaluate_module(m);
+        let completion = agent.module_completion(r);
+        let completion = agent.after_script(completion);
+        match completion {
+            crate::interp::Completion::Normal(v) => Ok(self.local_of(v)),
+            crate::interp::Completion::Threw(e) => Err(Thrown::Value(self.local_of(e))),
+            crate::interp::Completion::Terminated => Err(Thrown::Terminated),
+        }
+    }
+
+    /// A module's namespace object.
+    pub fn module_namespace(&mut self, module: Local<'_>) -> JsResult<'a, Local<'a>> {
+        let m = self.value_of(module);
+        let r = self.agent_mut().module_namespace(m);
+        let v = self.lift(r)?;
+        Ok(self.local_of(v))
+    }
+
+    /// A promise's state and result: `None` for a value that is not a
+    /// promise.
+    pub fn promise_state(&mut self, promise: Local<'_>) -> Option<(PromiseState, Local<'a>)> {
+        let p = self.value_of(promise);
+        let (state, result) = self.agent_mut().promise_state(p)?;
+        let state = match state {
+            0 => PromiseState::Pending,
+            1 => PromiseState::Fulfilled,
+            _ => PromiseState::Rejected,
+        };
+        Some((state, self.local_of(result)))
+    }
+}
+
+/// A module's request: its specifier and import attributes (key, value).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleRequest {
+    pub specifier: String,
+    pub attributes: Vec<(String, String)>,
+}
+
+/// Where a promise stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromiseState {
+    Pending,
+    Fulfilled,
+    Rejected,
 }
 
 impl Agent {

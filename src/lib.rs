@@ -73,6 +73,8 @@ mod language_tests;
 #[cfg(test)]
 mod lexer_tests;
 #[cfg(test)]
+mod module_tests;
+#[cfg(test)]
 mod normalize_tests;
 #[cfg(test)]
 mod object_tests;
@@ -93,7 +95,7 @@ mod typed_tests;
 #[cfg(test)]
 mod using_tests;
 
-pub use embed::{ErrorKind, HostFn, JsResult, RealmId, Thrown};
+pub use embed::{ErrorKind, HostFn, JsResult, ModuleRequest, PromiseState, RealmId, Thrown};
 pub use heap::HeapStats;
 pub use string::{Atom, PropertyKey};
 pub use unicode_tables::UNICODE_VERSION;

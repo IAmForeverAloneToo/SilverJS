@@ -99,12 +99,29 @@ pub(super) fn generate_with_stats(
         names: vec![None; a.functions.len()],
         field_names: HashMap::new(),
     };
+    // `export default function () {}` is named "default".
+    if let Some(top) = a.key(ScopeKey::Program)
+        && let Some(&i) = a.scope(top).names.get(crate::compiler::scope::DEFAULT)
+        && let Some(f) = a.scope(top).bindings.get(i as usize).and_then(|b| b.func)
+        && let Some(&index) = a.func_index.get(&f)
+        && let Some(slot) = shared.names.get_mut(index as usize)
+    {
+        let func = program.ast.func(f);
+        let kind = match (func.is_async, func.is_generator) {
+            (true, true) => FunctionKind::AsyncGenerator,
+            (false, true) => FunctionKind::Generator,
+            (true, false) => FunctionKind::Async,
+            (false, false) => FunctionKind::Normal,
+        };
+        *slot = Some((units("default"), kind));
+    }
     let mut functions = Vec::with_capacity(a.functions.len());
     for fi in 0..a.functions.len() {
         let index = u32::try_from(fi).unwrap_or(u32::MAX);
         functions.push(Gen::new(&mut shared, index).function()?);
     }
     let globals = globals(program, a);
+    let module = module_info(a, &mut shared);
     let peak = shared.peak_stack;
     Ok((
         CompiledUnit {
@@ -114,9 +131,63 @@ pub(super) fn generate_with_stats(
             source: source.into(),
             eval: a.scopes.first().is_some_and(|s| s.kind == ScopeKind::Eval),
             stand_ins: program.stand_ins,
+            module,
         },
         peak,
     ))
+}
+
+/// A module's static record, its bindings placed: an export of an
+/// imported binding (or namespace) is a re-export of what it imports.
+fn module_info(a: &Analysis, shared: &mut Shared) -> Option<crate::compiler::ModuleInfo> {
+    let shape = a.module.as_ref()?;
+    let top = a.key(ScopeKey::Program)?;
+    let scope = a.scope(top);
+    let slot_of = |name: &str| {
+        scope
+            .names
+            .get(name)
+            .and_then(|&i| scope.bindings.get(i as usize))
+            .and_then(|b| match b.loc {
+                Loc::Slot(k) => Some((k, b.kind)),
+                _ => None,
+            })
+    };
+    let mut info = crate::compiler::ModuleInfo {
+        scope: shared.scope_info(top),
+        requests: shape.requests.clone(),
+        star_exports: shape.stars.clone(),
+        indirect_exports: shape.indirect.clone(),
+        ..Default::default()
+    };
+    for (request, name, local) in &shape.imports {
+        if let Some((slot, _)) = slot_of(local) {
+            info.imports.push((*request, name.clone(), slot));
+        }
+    }
+    for (exported, local) in &shape.locals {
+        let Some((slot, kind)) = slot_of(local) else {
+            continue;
+        };
+        // An imported namespace too: re-exported as `export * as` would,
+        // so two modules exporting one namespace are not ambiguous.
+        if matches!(kind, BindingKind::Import | BindingKind::ImportNamespace)
+            && let Some((request, name, _)) = shape.imports.iter().find(|(_, _, l)| **l == **local)
+        {
+            info.indirect_exports
+                .push((exported.clone(), *request, name.clone()));
+        } else {
+            info.local_exports.push((exported.clone(), slot));
+        }
+    }
+    for b in &scope.bindings {
+        if let (Some(f), Loc::Slot(k)) = (b.func, b.loc)
+            && let Some(&index) = a.func_index.get(&f)
+        {
+            info.functions.push((k, index));
+        }
+    }
+    Some(info)
 }
 
 /// The script's top-level declarations.
@@ -908,6 +979,13 @@ impl<'s, 'a> Gen<'s, 'a> {
                 self.reg_op(Op::Ldar, reg);
                 self.tdz_acc(&r, name, span);
             }
+            // A module's import: read through its reference, which
+            // checks the TDZ of what it refers to.
+            Place::Slot { depth, slot } if r.kind == Some(BindingKind::Import) => {
+                let n = self.name(name);
+                self.pos(span);
+                self.emit(Op::LdaImport, &[i64::from(depth), i64::from(slot), n]);
+            }
             Place::Slot { depth, slot } => {
                 self.emit(Op::LdaSlot, &[i64::from(depth), i64::from(slot)]);
                 self.tdz_acc(&r, name, span);
@@ -980,7 +1058,9 @@ impl<'s, 'a> Gen<'s, 'a> {
             }
         }
         match r.kind {
-            Some(BindingKind::Const) if !init && r.place != Place::Global => {
+            Some(BindingKind::Const | BindingKind::Import | BindingKind::ImportNamespace)
+                if !init && r.place != Place::Global =>
+            {
                 self.pos(span);
                 self.emit(Op::ThrowConstAssign, &[n]);
                 return Ok(());

@@ -173,6 +173,31 @@ impl Gen<'_, '_> {
         Ok(())
     }
 
+    /// An export declaration's code: what it declares, as a declaration;
+    /// `export default`'s value, named "default" if it is an anonymous
+    /// function or class, in its binding. (Its functions are made when
+    /// the module is linked; the rest exports nothing at run time.)
+    fn export_stmt(&mut self, d: &crate::ast::ExportDecl, span: Span) -> R {
+        use crate::ast::ExportDecl;
+        use crate::compiler::scope::DEFAULT;
+        match d {
+            ExportDecl::Decl(s) => self.stmt(*s),
+            ExportDecl::DefaultDecl(s) => match &self.ast.stmt(*s).kind {
+                Stmt::Function(_) => Ok(()),
+                Stmt::Class(c) if self.ast.class(*c).name.is_none() => {
+                    self.class(*c, Some(&units("default")))?;
+                    self.store_name(DEFAULT, span, true)
+                }
+                _ => self.stmt(*s),
+            },
+            ExportDecl::DefaultExpr(e) => {
+                self.expr_named(*e, Some(&units("default")))?;
+                self.store_name(DEFAULT, span, true)
+            }
+            ExportDecl::Named { .. } | ExportDecl::All { .. } => Ok(()),
+        }
+    }
+
     pub(super) fn stmt(&mut self, id: StmtId) -> R {
         let node = self.ast.stmt(id);
         let span = node.span;
@@ -283,7 +308,9 @@ impl Gen<'_, '_> {
             } => self.switch(id, *discriminant, cases, labels)?,
             Stmt::Labeled { label, body } => self.labeled(label, *body, labels)?,
             Stmt::With { object, body } => self.with_stmt(id, *object, *body)?,
-            Stmt::Import(_) | Stmt::Export(_) => return Err(unsupported("modules", span)),
+            // A module's imports are bound when it is linked.
+            Stmt::Import(_) => {}
+            Stmt::Export(d) => self.export_stmt(d, span)?,
         }
         Ok(())
     }

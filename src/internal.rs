@@ -75,6 +75,14 @@ pub(crate) enum InternalCell {
     Table(Box<crate::table::Table>),
     /// An `ArrayBuffer`'s data block.
     Buffer(Box<crate::buffer::Buffer>),
+    /// A module record ([`crate::interp::modules`]).
+    Module(Box<crate::interp::modules::ModuleRecord>),
+    /// What a module's import refers to: a binding of the module it
+    /// resolved to, by that module's environment and slot.
+    ImportRef {
+        env: Value,
+        slot: u32,
+    },
 }
 
 impl Trace for InternalCell {
@@ -101,6 +109,8 @@ impl Trace for InternalCell {
             }
             InternalCell::Table(t) => t.trace(out),
             InternalCell::Buffer(_) => {}
+            InternalCell::Module(m) => m.trace(out),
+            InternalCell::ImportRef { env, .. } => out.push(*env),
         }
     }
 
@@ -113,6 +123,10 @@ impl Trace for InternalCell {
             InternalCell::Buffer(b) => {
                 std::mem::size_of::<crate::buffer::Buffer>() + b.bytes.capacity()
             }
+            // Its size alone: its lists are filled after it is made, and
+            // what a cell counts may not change while it lives.
+            InternalCell::Module(_) => std::mem::size_of::<crate::interp::modules::ModuleRecord>(),
+            InternalCell::ImportRef { .. } => 0,
         }
     }
 }

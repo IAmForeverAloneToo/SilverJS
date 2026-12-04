@@ -100,12 +100,20 @@ impl Agent {
             .unwrap_or_default()
     }
 
-    /// Whether `o` is a proxy.
+    /// Whether `o` is a proxy, or the other exotic object whose internal
+    /// methods are the agent's (a module namespace): what goes past the
+    /// heap's ordinary ones.
     pub(crate) fn is_proxy(&self, o: u32) -> bool {
         self.heap
             .objects
             .get(o)
-            .is_some_and(|c| c.kind() == ObjectKind::Proxy)
+            .is_some_and(|c| matches!(c.kind(), ObjectKind::Proxy | ObjectKind::ModuleNamespace))
+    }
+
+    /// Whether `o`'s internal methods are an ordinary object's where these
+    /// are concerned: a namespace's prototype and extensibility are.
+    fn ordinary_shape(&self, o: u32) -> bool {
+        !self.is_proxy(o) || self.namespace_module(o).is_some()
     }
 
     /// A proxy's target and handler, or the TypeError of a revoked one
@@ -150,7 +158,7 @@ impl Agent {
 
     /// `[[GetPrototypeOf]]`.
     pub(crate) fn o_get_prototype_of(&mut self, o: u32) -> Res<Value> {
-        if !self.is_proxy(o) {
+        if self.ordinary_shape(o) {
             return Ok(self.heap.get_prototype_of(o));
         }
         let (target, handler, trap) = self.proxy_trap(o, "getPrototypeOf")?;
@@ -181,7 +189,7 @@ impl Agent {
 
     /// `[[SetPrototypeOf]]`.
     pub(crate) fn o_set_prototype_of(&mut self, o: u32, proto: Value) -> Res<bool> {
-        if !self.is_proxy(o) {
+        if self.ordinary_shape(o) {
             if self.is_immutable_prototype(o) {
                 return Ok(self.heap.get_prototype_of(o) == proto);
             }
@@ -207,7 +215,7 @@ impl Agent {
 
     /// `[[IsExtensible]]`.
     pub(crate) fn o_is_extensible(&mut self, o: u32) -> Res<bool> {
-        if !self.is_proxy(o) {
+        if self.ordinary_shape(o) {
             return Ok(self.heap.is_extensible(o));
         }
         let (target, handler, trap) = self.proxy_trap(o, "isExtensible")?;
@@ -226,7 +234,7 @@ impl Agent {
 
     /// `[[PreventExtensions]]`.
     pub(crate) fn o_prevent_extensions(&mut self, o: u32) -> Res<bool> {
-        if !self.is_proxy(o) {
+        if self.ordinary_shape(o) {
             return Ok(self.heap.prevent_extensions(o));
         }
         let (target, handler, trap) = self.proxy_trap(o, "preventExtensions")?;
@@ -258,6 +266,12 @@ impl Agent {
                 *value = self.element(o, i)?;
             }
             return Ok(p);
+        }
+        if self.namespace_module(o).is_some() {
+            if matches!(key, PropertyKey::Symbol(_)) {
+                return Ok(self.heap.get_own_property(o, key));
+            }
+            return self.namespace_own(o, key);
         }
         let (target, handler, trap) = self.proxy_trap(o, "getOwnPropertyDescriptor")?;
         let t = target.as_object().unwrap_or(0);
@@ -319,7 +333,10 @@ impl Agent {
         key: PropertyKey,
         desc: Descriptor,
     ) -> Res<bool> {
-        if !self.is_proxy(o) {
+        if self.namespace_module(o).is_some() && !matches!(key, PropertyKey::Symbol(_)) {
+            return self.namespace_define(o, key, &desc);
+        }
+        if self.ordinary_shape(o) {
             if let Some(v) = desc.value
                 && let Some(i) = self.heap.typed_key(o, key)
                 && self.heap.plain_elt(o, v).is_none()
@@ -414,6 +431,12 @@ impl Agent {
     }
 
     fn proxy_has(&mut self, o: u32, key: PropertyKey) -> Res<bool> {
+        if self.namespace_module(o).is_some() {
+            if matches!(key, PropertyKey::Symbol(_)) {
+                return Ok(self.heap.get_own_property(o, key).is_some());
+            }
+            return Ok(self.namespace_has(o, key));
+        }
         let (target, handler, trap) = self.proxy_trap(o, "has")?;
         let t = target.as_object().unwrap_or(0);
         if trap.is_undefined() {
@@ -450,6 +473,15 @@ impl Agent {
     }
 
     pub(crate) fn proxy_get(&mut self, o: u32, key: PropertyKey, receiver: Value) -> Res<Value> {
+        if self.namespace_module(o).is_some() {
+            if matches!(key, PropertyKey::Symbol(_)) {
+                return Ok(match self.heap.get_own_property(o, key) {
+                    Some(OwnProperty::Data { value, .. }) => value,
+                    _ => Value::UNDEFINED,
+                });
+            }
+            return self.namespace_get(o, key);
+        }
         let (target, handler, trap) = self.proxy_trap(o, "get")?;
         let t = target.as_object().unwrap_or(0);
         if trap.is_undefined() {
@@ -526,6 +558,10 @@ impl Agent {
         value: Value,
         receiver: Value,
     ) -> Res<bool> {
+        // A namespace is never written (section 10.4.6.9).
+        if self.namespace_module(o).is_some() {
+            return Ok(false);
+        }
         let (target, handler, trap) = self.proxy_trap(o, "set")?;
         let t = target.as_object().unwrap_or(0);
         if trap.is_undefined() {
@@ -563,6 +599,12 @@ impl Agent {
         if !self.is_proxy(o) {
             return Ok(self.heap.delete(o, key));
         }
+        if self.namespace_module(o).is_some() {
+            if matches!(key, PropertyKey::Symbol(_)) {
+                return Ok(self.heap.delete(o, key));
+            }
+            return Ok(!self.namespace_has(o, key));
+        }
         let (target, handler, trap) = self.proxy_trap(o, "deleteProperty")?;
         let t = target.as_object().unwrap_or(0);
         if trap.is_undefined() {
@@ -590,6 +632,11 @@ impl Agent {
     pub(crate) fn o_own_keys(&mut self, o: u32) -> Res<Vec<PropertyKey>> {
         if !self.is_proxy(o) {
             return Ok(self.heap.own_keys(o));
+        }
+        if self.namespace_module(o).is_some() {
+            let mut keys = self.namespace_keys(o);
+            keys.extend(self.heap.own_keys(o));
+            return Ok(keys);
         }
         let (target, handler, trap) = self.proxy_trap(o, "ownKeys")?;
         let t = target.as_object().unwrap_or(0);

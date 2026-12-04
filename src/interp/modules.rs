@@ -1,0 +1,734 @@
+//! Modules (section 16.2.1): a source text module record for each
+//! compiled module, its requests filled by the embedder (the engine never
+//! resolves a specifier or fetches anything itself), linked in dependency
+//! order (each import a reference to the binding it resolves to, each
+//! function declaration made), evaluated in that order, and read through
+//! namespace objects.
+//!
+//! A module record is an internal cell; its environment is made with it,
+//! so an import can refer to a binding of a module not yet linked (a
+//! cycle). An import's slot holds an [`InternalCell::ImportRef`] to the
+//! binding it resolved to, which `LdaImport` reads through.
+
+use super::messages::{self, ErrorType};
+use super::{Abrupt, Completion, Origin, Res};
+use crate::agent::Agent;
+use crate::compiler::{CompiledUnit, ModuleInfo};
+use crate::heap::{InternalCell, ObjectCell};
+use crate::object::{Descriptor, ObjectKind, OwnProperty};
+use crate::string::PropertyKey;
+use crate::value::{RefKind, Value};
+
+/// The most modules a link or an evaluation goes through, one inside
+/// another: both recurse.
+const MAX_MODULE_DEPTH: usize = 2_000;
+
+/// Where a module stands (section 16.2.1.5, [[Status]]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Status {
+    Unlinked,
+    Linking,
+    Linked,
+    Evaluating,
+    Evaluated,
+}
+
+/// A source text module record.
+#[derive(Debug, Clone)]
+pub(crate) struct ModuleRecord {
+    /// Its compiled unit (an id of [`super::Vm::unit`]).
+    pub unit: u32,
+    /// Its environment, made with it.
+    pub env: Value,
+    pub status: Status,
+    /// The module each request resolved to, as the embedder gave it;
+    /// undefined until then.
+    pub loaded: Vec<Value>,
+    /// Its namespace object, made at the first ask; undefined until then.
+    pub namespace: Value,
+    /// The names its namespace has, sorted, and what each reads.
+    pub exports: Vec<(PropertyKey, Target)>,
+    /// What its evaluation threw, once it has; uninitialized if nothing.
+    pub error: Value,
+    pub dfs_index: u32,
+    pub dfs_ancestor: u32,
+}
+
+impl ModuleRecord {
+    pub(crate) fn trace(&self, out: &mut Vec<Value>) {
+        out.push(self.env);
+        out.push(self.namespace);
+        out.push(self.error);
+        out.extend_from_slice(&self.loaded);
+        for (_, t) in &self.exports {
+            match t {
+                Target::Binding(env, _) => out.push(*env),
+                Target::Namespace(m) => out.push(*m),
+            }
+        }
+    }
+}
+
+/// What an export resolves to: a binding (its module's environment and
+/// slot), or a module's namespace (`export * as ns`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Target {
+    Binding(Value, u32),
+    Namespace(Value),
+}
+
+/// ResolveExport's answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Resolved {
+    Found(Target),
+    /// No such export (or a cycle of re-exports).
+    None,
+    /// Two `export *`s give it differently.
+    Ambiguous,
+}
+
+impl Agent {
+    /// The module record `m` names.
+    fn module(&self, m: Value) -> Option<&ModuleRecord> {
+        match self.heap.internals.get(m.as_reference()?.1)? {
+            InternalCell::Module(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    fn module_mut(&mut self, m: Value) -> Option<&mut ModuleRecord> {
+        match self.heap.internals.get_mut(m.as_reference()?.1)? {
+            InternalCell::Module(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    /// Whether `v` is a module record.
+    pub(crate) fn is_module(&self, v: Value) -> bool {
+        matches!(v.as_reference(), Some((RefKind::Internal, _))) && self.module(v).is_some()
+    }
+
+    /// A module's static record, from its unit.
+    fn module_info(&self, m: Value) -> Option<std::rc::Rc<CompiledUnit>> {
+        let unit = self.module(m)?.unit;
+        self.vm.unit(unit).map(|u| std::rc::Rc::clone(&u.code))
+    }
+
+    fn info_of(code: &CompiledUnit) -> &ModuleInfo {
+        static EMPTY: std::sync::OnceLock<ModuleInfo> = std::sync::OnceLock::new();
+        code.module
+            .as_ref()
+            .unwrap_or_else(|| EMPTY.get_or_init(ModuleInfo::default))
+    }
+
+    /// Compiles `source` as a module named `url`: its record, its
+    /// requests not yet filled. A syntax error is thrown.
+    pub(crate) fn compile_module(&mut self, source: &str, url: &str) -> Res<Value> {
+        self.ensure_realm()?;
+        let unit = match crate::compiler::compile(source, crate::parser::Goal::Module) {
+            Ok(u) => u,
+            Err(crate::compiler::CompileError::Syntax(e)) => {
+                return Err(self.throw_error(ErrorType::SyntaxError, e.message));
+            }
+            Err(e) => return Err(self.throw_error(ErrorType::SyntaxError, e.to_string())),
+        };
+        let requests = unit.module.as_ref().map_or(0, |m| m.requests.len());
+        let scope = unit.module.as_ref().map_or(0, |m| m.scope);
+        let id = self.install(unit, Origin::Script(url.into()))?;
+        let made = self
+            .new_env(id, scope as usize, Value::UNDEFINED)
+            .and_then(|env| {
+                self.vm.temps.push(env);
+                let m = self.alloc_internal(InternalCell::Module(Box::new(ModuleRecord {
+                    unit: id,
+                    env,
+                    status: Status::Unlinked,
+                    loaded: vec![Value::UNDEFINED; requests],
+                    namespace: Value::UNDEFINED,
+                    exports: Vec::new(),
+                    error: Value::UNINITIALIZED,
+                    dfs_index: 0,
+                    dfs_ancestor: 0,
+                })));
+                self.vm.temps.pop();
+                m
+            });
+        // The record keeps the unit from here.
+        self.unpin_unit(id);
+        made
+    }
+
+    /// The URL a module was compiled with.
+    pub(crate) fn module_url(&self, m: Value) -> String {
+        let Some(r) = self.module(m) else {
+            return String::new();
+        };
+        match self.vm.unit(r.unit).map(|u| &u.origin) {
+            Some(Origin::Script(url)) => url.to_string(),
+            _ => String::new(),
+        }
+    }
+
+    /// A module's requests: each specifier and its attributes.
+    pub(crate) fn module_requests(&self, m: Value) -> Vec<(String, Vec<(String, String)>)> {
+        let Some(code) = self.module_info(m) else {
+            return Vec::new();
+        };
+        let text = |u: &[u16]| String::from_utf16_lossy(u);
+        Self::info_of(&code)
+            .requests
+            .iter()
+            .map(|(s, a)| (text(s), a.iter().map(|(k, v)| (text(k), text(v))).collect()))
+            .collect()
+    }
+
+    /// The module a request of `m` resolved to; undefined if none yet.
+    pub(crate) fn module_loaded(&self, m: Value, request: usize) -> Value {
+        self.module(m)
+            .and_then(|r| r.loaded.get(request).copied())
+            .unwrap_or(Value::UNDEFINED)
+    }
+
+    /// Fills a request of `m` with the module the embedder gave.
+    pub(crate) fn set_module_loaded(&mut self, m: Value, request: usize, to: Value) {
+        if let Some(slot) = self.module_mut(m).and_then(|r| r.loaded.get_mut(request)) {
+            *slot = to;
+        }
+    }
+
+    /// Link() (section 16.2.1.5.1): `m` and the modules it reaches, each
+    /// request filled. On an error, those it was linking go back to
+    /// unlinked.
+    pub(crate) fn link_module(&mut self, m: Value) -> Res<()> {
+        let mut stack = Vec::new();
+        let r = self.inner_link(m, &mut stack, 0, 0);
+        if r.is_err() {
+            for s in stack {
+                if let Some(rec) = self.module_mut(s) {
+                    rec.status = Status::Unlinked;
+                }
+            }
+        }
+        r.map(|_| ())
+    }
+
+    fn inner_link(
+        &mut self,
+        m: Value,
+        stack: &mut Vec<Value>,
+        index: u32,
+        depth: usize,
+    ) -> Res<u32> {
+        if depth > MAX_MODULE_DEPTH {
+            return Err(self.throw_error(ErrorType::RangeError, messages::STACK_OVERFLOW));
+        }
+        let Some(rec) = self.module_mut(m) else {
+            return Err(self.throw_error(ErrorType::TypeError, "Not a module"));
+        };
+        if rec.status != Status::Unlinked {
+            return Ok(index);
+        }
+        rec.status = Status::Linking;
+        rec.dfs_index = index;
+        rec.dfs_ancestor = index;
+        let loaded = rec.loaded.clone();
+        let mut index = index + 1;
+        stack.push(m);
+        for required in loaded {
+            if !self.is_module(required) {
+                return Err(
+                    self.throw_error(ErrorType::TypeError, "A module request was not loaded")
+                );
+            }
+            index = self.inner_link(required, stack, index, depth + 1)?;
+            if let Some(r) = self.module(required)
+                && r.status == Status::Linking
+            {
+                let a = r.dfs_ancestor;
+                if let Some(rec) = self.module_mut(m) {
+                    rec.dfs_ancestor = rec.dfs_ancestor.min(a);
+                }
+            }
+        }
+        self.initialize_environment(m)?;
+        let (i, a) = self
+            .module(m)
+            .map_or((0, 0), |r| (r.dfs_index, r.dfs_ancestor));
+        if i == a {
+            while let Some(done) = stack.pop() {
+                if let Some(r) = self.module_mut(done) {
+                    r.status = Status::Linked;
+                }
+                if done == m {
+                    break;
+                }
+            }
+        }
+        Ok(index)
+    }
+
+    /// InitializeEnvironment (section 16.2.1.6.4): its re-exports checked,
+    /// its imports bound, its functions made.
+    fn initialize_environment(&mut self, m: Value) -> Res<()> {
+        let Some(code) = self.module_info(m) else {
+            return Ok(());
+        };
+        let info = Self::info_of(&code);
+        for (name, request, import) in &info.indirect_exports {
+            let r = self.resolve_export(m, name, &mut Vec::new());
+            if let Resolved::None | Resolved::Ambiguous = r {
+                let specifier = Self::specifier(info, *request);
+                let wanted = import.as_deref().unwrap_or(name);
+                return Err(self.missing_export(&specifier, wanted, r == Resolved::Ambiguous));
+            }
+        }
+        let (env, unit, loaded) = match self.module(m) {
+            Some(r) => (r.env, r.unit, r.loaded.clone()),
+            None => return Ok(()),
+        };
+        let env_index = env.as_reference().map_or(0, |(_, i)| i);
+        for (request, name, slot) in &info.imports {
+            let imported = loaded
+                .get(*request as usize)
+                .copied()
+                .unwrap_or(Value::UNDEFINED);
+            let value = match name {
+                None => self.module_namespace(imported)?,
+                Some(name) => match self.resolve_export(imported, name, &mut Vec::new()) {
+                    Resolved::Found(Target::Namespace(n)) => self.module_namespace(n)?,
+                    Resolved::Found(Target::Binding(e, s)) => {
+                        self.alloc_internal(InternalCell::ImportRef { env: e, slot: s })?
+                    }
+                    r @ (Resolved::None | Resolved::Ambiguous) => {
+                        let specifier = Self::specifier(info, *request);
+                        return Err(self.missing_export(
+                            &specifier,
+                            name,
+                            r == Resolved::Ambiguous,
+                        ));
+                    }
+                },
+            };
+            self.set_slot(Some(env_index), *slot as usize, value);
+        }
+        for &(slot, func) in &info.functions {
+            let f = self.make_closure(unit, func, env)?;
+            self.set_slot(Some(env_index), slot as usize, f);
+        }
+        Ok(())
+    }
+
+    /// A request's specifier as its module wrote it.
+    fn specifier(info: &ModuleInfo, request: u32) -> String {
+        info.requests
+            .get(request as usize)
+            .map(|(s, _)| String::from_utf16_lossy(s))
+            .unwrap_or_default()
+    }
+
+    /// The SyntaxError of an import or re-export nothing resolves, naming
+    /// the request as its importer wrote it (the reference browser's
+    /// words): `ambiguous` for one two star exports give differently.
+    fn missing_export(&mut self, specifier: &str, name: &[u16], ambiguous: bool) -> Abrupt {
+        let name = String::from_utf16_lossy(name);
+        let text = if ambiguous {
+            format!(
+                "The requested module '{specifier}' contains conflicting star exports for name '{name}'"
+            )
+        } else {
+            format!("The requested module '{specifier}' does not provide an export named '{name}'")
+        };
+        self.throw_error(ErrorType::SyntaxError, text)
+    }
+
+    /// ResolveExport (section 16.2.1.6.3).
+    fn resolve_export(
+        &self,
+        m: Value,
+        name: &[u16],
+        set: &mut Vec<(Value, Box<[u16]>)>,
+    ) -> Resolved {
+        if set.len() > MAX_MODULE_DEPTH {
+            return Resolved::None;
+        }
+        if set.iter().any(|(sm, sn)| *sm == m && **sn == *name) {
+            return Resolved::None;
+        }
+        set.push((m, name.into()));
+        let (Some(code), Some(rec)) = (self.module_info(m), self.module(m)) else {
+            return Resolved::None;
+        };
+        let info = Self::info_of(&code);
+        if let Some((_, slot)) = info.local_exports.iter().find(|(n, _)| **n == *name) {
+            return Resolved::Found(Target::Binding(rec.env, *slot));
+        }
+        let loaded = rec.loaded.clone();
+        let at = |r: u32| loaded.get(r as usize).copied().unwrap_or(Value::UNDEFINED);
+        if let Some((_, request, import)) =
+            info.indirect_exports.iter().find(|(n, _, _)| **n == *name)
+        {
+            return match import {
+                None => Resolved::Found(Target::Namespace(at(*request))),
+                Some(i) => self.resolve_export(at(*request), i, set),
+            };
+        }
+        if *name == *"default".encode_utf16().collect::<Vec<u16>>() {
+            return Resolved::None;
+        }
+        let mut star = Resolved::None;
+        for &request in &info.star_exports {
+            match self.resolve_export(at(request), name, set) {
+                Resolved::Ambiguous => return Resolved::Ambiguous,
+                Resolved::None => {}
+                found => {
+                    if star == Resolved::None {
+                        star = found;
+                    } else if star != found {
+                        return Resolved::Ambiguous;
+                    }
+                }
+            }
+        }
+        star
+    }
+
+    /// GetExportedNames (section 16.2.1.6.2).
+    fn exported_names(&self, m: Value, seen: &mut Vec<Value>, out: &mut Vec<Box<[u16]>>) {
+        if seen.contains(&m) || seen.len() > MAX_MODULE_DEPTH {
+            return;
+        }
+        seen.push(m);
+        let (Some(code), Some(rec)) = (self.module_info(m), self.module(m)) else {
+            return;
+        };
+        let info = Self::info_of(&code);
+        let top = seen.len() == 1;
+        let default: Vec<u16> = "default".encode_utf16().collect();
+        let add = |n: &[u16], out: &mut Vec<Box<[u16]>>| {
+            if !out.iter().any(|o| **o == *n) {
+                out.push(n.into());
+            }
+        };
+        for (n, _) in &info.local_exports {
+            if top || **n != *default {
+                add(n, out);
+            }
+        }
+        for (n, _, _) in &info.indirect_exports {
+            if top || **n != *default {
+                add(n, out);
+            }
+        }
+        let loaded = rec.loaded.clone();
+        for &request in &info.star_exports {
+            let target = loaded
+                .get(request as usize)
+                .copied()
+                .unwrap_or(Value::UNDEFINED);
+            let mut names = Vec::new();
+            self.exported_names(target, seen, &mut names);
+            for n in &names {
+                if **n != *default {
+                    add(n, out);
+                }
+            }
+        }
+    }
+
+    /// GetModuleNamespace (section 16.2.1.10): made at the first ask,
+    /// with the names that resolve, sorted.
+    pub(crate) fn module_namespace(&mut self, m: Value) -> Res<Value> {
+        let Some(rec) = self.module(m) else {
+            return Err(self.throw_error(ErrorType::TypeError, "Not a module"));
+        };
+        if !rec.namespace.is_undefined() {
+            return Ok(rec.namespace);
+        }
+        let mut names = Vec::new();
+        self.exported_names(m, &mut Vec::new(), &mut names);
+        names.sort();
+        let mut exports = Vec::new();
+        for n in names {
+            if let Resolved::Found(t) = self.resolve_export(m, &n, &mut Vec::new()) {
+                let key = self.heap.atoms.key(&n);
+                exports.push((key, t));
+            }
+        }
+        let cell = ObjectCell::with_internal(Value::NULL, ObjectKind::ModuleNamespace, vec![m]);
+        let ns = self.alloc_object(cell)?;
+        // The record keeps it from here, while its tag is made.
+        if let Some(r) = self.module_mut(m) {
+            r.namespace = ns;
+            r.exports = exports;
+        }
+        let o = ns.as_object().unwrap_or(0);
+        let tag = self.well_known_key(crate::builtins::Wk::ToStringTag);
+        let text = self.new_string("Module")?;
+        self.heap.define_own_property(
+            o,
+            tag,
+            Descriptor {
+                value: Some(text),
+                writable: Some(false),
+                enumerable: Some(false),
+                configurable: Some(false),
+                ..Descriptor::default()
+            },
+        );
+        self.heap.prevent_extensions(o);
+        Ok(ns)
+    }
+
+    /// Evaluate() without top-level await (section 16.2.1.5.3): `m` and
+    /// the modules it reaches run in dependency order, each once; an
+    /// error is each one's in its strongly connected part, thrown again
+    /// by a later evaluation. Its promise, settled.
+    pub(crate) fn evaluate_module(&mut self, m: Value) -> Res<Value> {
+        let promise = self.new_promise()?;
+        self.vm.temps.push(promise);
+        let mut stack = Vec::new();
+        let r = self.inner_evaluate(m, &mut stack, 0, 0);
+        let settled = match r {
+            Ok(_) => self.resolve_promise(promise, Value::UNDEFINED),
+            Err(Abrupt::Throw) => {
+                let e = self.vm.exception;
+                for s in stack {
+                    if let Some(rec) = self.module_mut(s) {
+                        rec.status = Status::Evaluated;
+                        rec.error = e;
+                    }
+                }
+                self.reject_promise(promise, e)
+            }
+            Err(Abrupt::Terminate) => Err(Abrupt::Terminate),
+        };
+        self.vm.temps.pop();
+        settled.map(|()| promise)
+    }
+
+    fn inner_evaluate(
+        &mut self,
+        m: Value,
+        stack: &mut Vec<Value>,
+        index: u32,
+        depth: usize,
+    ) -> Res<u32> {
+        if depth > MAX_MODULE_DEPTH {
+            return Err(self.throw_error(ErrorType::RangeError, messages::STACK_OVERFLOW));
+        }
+        let Some(rec) = self.module_mut(m) else {
+            return Err(self.throw_error(ErrorType::TypeError, "Not a module"));
+        };
+        match rec.status {
+            Status::Evaluated => {
+                if rec.error == Value::UNINITIALIZED {
+                    return Ok(index);
+                }
+                self.vm.exception = rec.error;
+                return Err(Abrupt::Throw);
+            }
+            Status::Evaluating => return Ok(index),
+            Status::Linked => {}
+            Status::Unlinked | Status::Linking => {
+                return Err(self.throw_error(ErrorType::TypeError, "The module is not linked"));
+            }
+        }
+        rec.status = Status::Evaluating;
+        rec.dfs_index = index;
+        rec.dfs_ancestor = index;
+        let loaded = rec.loaded.clone();
+        let mut index = index + 1;
+        stack.push(m);
+        for required in loaded {
+            index = self.inner_evaluate(required, stack, index, depth + 1)?;
+            if let Some(r) = self.module(required)
+                && r.status == Status::Evaluating
+            {
+                let a = r.dfs_ancestor;
+                if let Some(rec) = self.module_mut(m) {
+                    rec.dfs_ancestor = rec.dfs_ancestor.min(a);
+                }
+            }
+        }
+        self.run_module_body(m)?;
+        let (i, a) = self
+            .module(m)
+            .map_or((0, 0), |r| (r.dfs_index, r.dfs_ancestor));
+        if i == a {
+            while let Some(done) = stack.pop() {
+                if let Some(r) = self.module_mut(done) {
+                    r.status = Status::Evaluated;
+                }
+                if done == m {
+                    break;
+                }
+            }
+        }
+        Ok(index)
+    }
+
+    /// A module's code run: strict, `this` undefined, in its environment.
+    fn run_module_body(&mut self, m: Value) -> Res<()> {
+        let Some((unit, env)) = self.module(m).map(|r| (r.unit, r.env)) else {
+            return Ok(());
+        };
+        let code = self.unit_code(unit).ok_or(Abrupt::Throw)?;
+        let regs = code.functions.first().map_or(0, |f| f.register_count);
+        let args = u32::try_from(self.vm.stack.len()).unwrap_or(u32::MAX);
+        self.vm
+            .stack
+            .resize(self.vm.stack.len() + regs as usize, Value::UNDEFINED);
+        self.vm.frames.push(super::Frame {
+            unit,
+            func: 0,
+            pc: 0,
+            resume: 0,
+            args,
+            base: args,
+            closure: Value::UNDEFINED,
+            this: Value::UNDEFINED,
+            new_target: Value::UNDEFINED,
+            context: env,
+            fn_context: env,
+            construct: false,
+            entry: true,
+            accessor: false,
+            caller_realm: self.vm.current,
+            generator: Value::UNDEFINED,
+        });
+        self.run_frames().map(|_| ())
+    }
+
+    /// What a slot holds, read through it if it is an import's reference.
+    pub(crate) fn deref_import(&self, held: Value) -> Value {
+        match held.as_reference() {
+            Some((RefKind::Internal, i)) => match self.heap.internals.get(i) {
+                Some(InternalCell::ImportRef { env, slot }) => {
+                    self.slot(env.as_reference().map(|(_, e)| e), *slot as usize)
+                }
+                _ => held,
+            },
+            _ => held,
+        }
+    }
+
+    /// `LdaImport`'s read: the binding an import's slot refers to, a
+    /// ReferenceError while it is uninitialized.
+    pub(crate) fn import_value(&mut self, held: Value, name: &str) -> Res<Value> {
+        let v = self.deref_import(held);
+        if v == Value::UNINITIALIZED {
+            return Err(self.throw_error(
+                ErrorType::ReferenceError,
+                messages::before_initialization(name),
+            ));
+        }
+        Ok(v)
+    }
+
+    /// A completion of a module's evaluation, for the embedder: its
+    /// promise, or what stopped it.
+    pub(crate) fn module_completion(&mut self, r: Res<Value>) -> Completion {
+        match r {
+            Ok(v) => Completion::Normal(v),
+            Err(Abrupt::Throw) => Completion::Threw(self.vm.exception),
+            Err(Abrupt::Terminate) => Completion::Terminated,
+        }
+    }
+
+    // The namespace object's internal methods (section 10.4.6), for its
+    // string keys; its symbol keys are an ordinary object's.
+
+    /// The module a namespace object is of, if `o` is one.
+    pub(crate) fn namespace_module(&self, o: u32) -> Option<Value> {
+        let c = self.heap.objects.get(o)?;
+        (c.kind() == ObjectKind::ModuleNamespace).then(|| c.internal().first().copied())?
+    }
+
+    fn namespace_target(&self, o: u32, key: PropertyKey) -> Option<Target> {
+        let m = self.namespace_module(o)?;
+        self.module(m)?
+            .exports
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, t)| *t)
+    }
+
+    /// `[[Get]]` of a string key: the binding's value, read live (in its
+    /// TDZ, the reference browser words it as a failed property read).
+    pub(crate) fn namespace_get(&mut self, o: u32, key: PropertyKey) -> Res<Value> {
+        self.namespace_value(o, key, true)
+    }
+
+    /// The binding's value; `read` for `[[Get]]`'s wording of its TDZ
+    /// error, `[[GetOwnProperty]]`'s plain one otherwise.
+    fn namespace_value(&mut self, o: u32, key: PropertyKey, read: bool) -> Res<Value> {
+        let Some(t) = self.namespace_target(o, key) else {
+            return Ok(Value::UNDEFINED);
+        };
+        match t {
+            Target::Namespace(m) => self.module_namespace(m),
+            Target::Binding(env, slot) => {
+                let e = env.as_reference().map(|(_, e)| e);
+                let v = self.slot(e, slot as usize);
+                if v == Value::UNINITIALIZED {
+                    let name = self.key_display(key);
+                    let message = if read {
+                        messages::namespace_tdz(&name)
+                    } else {
+                        messages::before_initialization(&name)
+                    };
+                    return Err(self.throw_error(ErrorType::ReferenceError, message));
+                }
+                Ok(v)
+            }
+        }
+    }
+
+    pub(crate) fn namespace_has(&self, o: u32, key: PropertyKey) -> bool {
+        self.namespace_target(o, key).is_some()
+    }
+
+    /// `[[GetOwnProperty]]` of a string key.
+    pub(crate) fn namespace_own(&mut self, o: u32, key: PropertyKey) -> Res<Option<OwnProperty>> {
+        if !self.namespace_has(o, key) {
+            return Ok(None);
+        }
+        let value = self.namespace_value(o, key, false)?;
+        Ok(Some(OwnProperty::Data {
+            value,
+            writable: true,
+            enumerable: true,
+            configurable: false,
+        }))
+    }
+
+    /// `[[DefineOwnProperty]]` of a string key.
+    pub(crate) fn namespace_define(
+        &mut self,
+        o: u32,
+        key: PropertyKey,
+        d: &Descriptor,
+    ) -> Res<bool> {
+        let Some(OwnProperty::Data { value, .. }) = self.namespace_own(o, key)? else {
+            return Ok(false);
+        };
+        if d.configurable == Some(true)
+            || d.enumerable == Some(false)
+            || d.get.is_some()
+            || d.set.is_some()
+            || d.writable == Some(false)
+        {
+            return Ok(false);
+        }
+        Ok(d.value
+            .is_none_or(|v| crate::object::same_value(&self.heap, v, value)))
+    }
+
+    /// The string keys, sorted.
+    pub(crate) fn namespace_keys(&self, o: u32) -> Vec<PropertyKey> {
+        self.namespace_module(o)
+            .and_then(|m| self.module(m))
+            .map(|r| r.exports.iter().map(|(k, _)| *k).collect())
+            .unwrap_or_default()
+    }
+}

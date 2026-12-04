@@ -130,3 +130,21 @@ name through the standard library's SipHash, about 9% of the eval
 loop above (whose loop alone is 4.75 of QuickJS-ng's). Pages choose
 these names, so whatever replaces it stays a keyed hash, resistant to
 flooding (HashDoS).
+
+## Lines near the anchor's limit (from 2026-12-05)
+
+The lead's watch: `prop_mono` and `array_push_index` sat 11 to 12% over
+the anchor (2974712) for several steps, near the 15% line. Each pushed
+step adds a row: SilverJS's ratio to QuickJS-ng against the anchor's,
+the median of five interleaved pairs, with the next-highest line. A
+line that climbs more than 3 points across steps gets its cause found
+before the next step goes on.
+
+| Step | prop_mono | array_push_index | Next-highest |
+|---|---|---|---|
+| J4.6x | not run (parse-only step) | not run | |
+| J4.6y | +7% | +9% | prop_poly +11% (the machine in use: a second pass) |
+| J4.6e | +8% | +11% | prop_poly +7% |
+| J4.6f | +11% | +12% | string_branch +6% |
+| J4.7a | +7% | +8% | calls +7%, prop_poly +7% |
+

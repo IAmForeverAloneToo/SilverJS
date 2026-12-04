@@ -3,10 +3,12 @@
 //! dropped after a collection and its slot reused, so a page that evals
 //! in a loop does not keep every eval's code. A unit is referred to by:
 //! a frame running it; a function object made from it
-//! ([`Callable::Code`]); an environment it describes (`Env::scope`); a
+//! ([`Callable::Code`]); a module record compiled from it (J4.7a); a
 //! captured stack's frames and a `CallSite`'s slots, for their text;
 //! the eval code whose caller it is ([`Origin::Eval`]); and, from its
-//! install until its first frame, its pin.
+//! install until its first frame, its pin. (An environment names its
+//! unit too, for lookups by name, but is reached only through one of
+//! these: a closure or frame of its unit, or a module's record.)
 
 use super::{Installed, Origin};
 use crate::agent::Agent;
@@ -173,11 +175,9 @@ impl Agent {
         }
         for cell in self.heap.internals.cells() {
             match cell {
-                InternalCell::Env(e) => {
-                    if let Some((u, _)) = e.scope {
-                        mark(u, &mut live, &mut work);
-                    }
-                }
+                // A module keeps its unit: what it exports is resolved
+                // from it when another module links.
+                InternalCell::Module(m) => mark(m.unit, &mut live, &mut work),
                 InternalCell::Stack(s) => {
                     for f in &s.frames {
                         if !f.native {

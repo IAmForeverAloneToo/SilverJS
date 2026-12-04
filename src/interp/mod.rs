@@ -25,6 +25,7 @@ mod class;
 mod eval;
 pub(crate) mod generator;
 mod iter;
+pub(crate) mod modules;
 mod units;
 
 use iter::SpreadCall;
@@ -228,6 +229,7 @@ impl Default for Vm {
                 source: Box::default(),
                 eval: false,
                 stand_ins: None,
+                module: None,
             }),
             installs: 0,
             unit_cap: units::MAX_UNITS,
@@ -1467,6 +1469,13 @@ impl Agent {
                         let (d, s) = (r.u(), r.u());
                         let env = self.env_at(self.top().context, d);
                         self.vm.acc = self.slot(env, s);
+                    }
+                    Op::LdaImport => {
+                        let (d, s, k) = (r.u(), r.u(), r.u());
+                        let env = self.env_at(self.top().context, d);
+                        let held = self.slot(env, s);
+                        let name = self.name_text(u, fi, k);
+                        self.vm.acc = tri!(self.import_value(held, &name), start);
                     }
                     Op::StaSlot => {
                         let (d, s) = (r.u(), r.u());

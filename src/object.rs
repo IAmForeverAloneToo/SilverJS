@@ -143,6 +143,9 @@ pub(crate) enum ObjectKind {
     AsyncDriver,
     /// A proxy: its target and handler (null once revoked).
     Proxy,
+    /// A module namespace object (section 10.4.6): its module in its
+    /// first internal slot; its string keys are the agent's.
+    ModuleNamespace,
     /// A promise: its state, result, handled flag and reactions
     /// ([`crate::builtins`]'s promise module).
     Promise,
@@ -1247,7 +1250,7 @@ impl Heap {
         let mut at = Some(o);
         while let Some(o) = at {
             let kind = self.object(o).map(|c| c.kind);
-            if kind == Some(ObjectKind::Proxy) {
+            if matches!(kind, Some(ObjectKind::Proxy | ObjectKind::ModuleNamespace)) {
                 return Got::Proxy(o);
             }
             if kind == Some(ObjectKind::TypedArray)
@@ -1291,7 +1294,7 @@ impl Heap {
         let mut found = None;
         while let Some(o) = at {
             let kind = self.object(o).map(|c| c.kind);
-            if kind == Some(ObjectKind::Proxy) {
+            if matches!(kind, Some(ObjectKind::Proxy | ObjectKind::ModuleNamespace)) {
                 return SetOutcome::Proxy(o);
             }
             if kind == Some(ObjectKind::TypedArray)
@@ -1334,10 +1337,10 @@ impl Heap {
                 let Some(r) = receiver.as_object() else {
                     return SetOutcome::Done(false);
                 };
-                // A proxy receiver, or a typed array one given a value
+                // A proxy or namespace receiver, or a typed array one given a value
                 // whose conversion may run script: the agent's to finish.
                 let kind = self.object(r).map(|c| c.kind);
-                if kind == Some(ObjectKind::Proxy)
+                if matches!(kind, Some(ObjectKind::Proxy | ObjectKind::ModuleNamespace))
                     || (kind == Some(ObjectKind::TypedArray) && self.plain_elt(r, value).is_none())
                 {
                     return SetOutcome::Receiver(r);

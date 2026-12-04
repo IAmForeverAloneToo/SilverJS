@@ -450,6 +450,20 @@ pub(crate) fn read_only(key: &str, object: &str) -> String {
     format!("Cannot assign to read only property '{key}' of object '{object}'")
 }
 
+/// `Cannot assign to property 'a' of [object Module]`.
+pub(crate) fn assign_to_property(key: &str, object: &str) -> String {
+    format!("Cannot assign to property '{key}' of {object}")
+}
+
+/// `Failed to read the 'x' property from 'Module': Cannot access 'x'
+/// before initialization`, a namespace's binding read in its TDZ.
+pub(crate) fn namespace_tdz(key: &str) -> String {
+    format!(
+        "Failed to read the '{key}' property from 'Module': {}",
+        before_initialization(key)
+    )
+}
+
 /// `Cannot assign to read only property '0' of string 'abc'`.
 pub(crate) fn read_only_primitive(key: &str, kind: &str, value: &str) -> String {
     format!("Cannot assign to read only property '{key}' of {kind} '{value}'")
