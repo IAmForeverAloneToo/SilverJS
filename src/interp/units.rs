@@ -26,6 +26,8 @@ pub(super) const INSTALLS_PER_COLLECTION: usize = 256;
 /// refuses rather than run the slot's new unit.
 const INDEX_BITS: u32 = 20;
 const INDEX_MASK: u32 = (1 << INDEX_BITS) - 1;
+/// The most units an agent holds at once (the slots an index can name).
+pub(super) const MAX_UNITS: usize = 1 << INDEX_BITS;
 /// A slot whose generation would pass this is not reused again, so that
 /// a generation never comes round.
 const LAST_GENERATION: u32 = (1 << (32 - INDEX_BITS)) - 1;
@@ -99,13 +101,22 @@ impl Agent {
                 return Ok(id_of(index, slot.generation));
             }
         }
+        // Past the cap, the agent is out of memory, as at the heap's
+        // limit: a `RangeError` script can catch, never a wrapped index.
         let index = self.vm.unit_slots.len();
-        if index > INDEX_MASK as usize {
-            return Err(self.range_error("Too many scripts and evals alive at once"));
+        if index >= self.vm.unit_cap.min(MAX_UNITS) {
+            return Err(self.out_of_memory());
         }
         unit.generation = 0;
         self.vm.unit_slots.push(unit);
         Ok(id_of(index, 0))
+    }
+
+    /// Lowers the most units the agent holds at once, to reach it in a
+    /// test.
+    #[cfg(test)]
+    pub(crate) fn set_unit_cap(&mut self, cap: usize) {
+        self.vm.unit_cap = cap;
     }
 
     /// Whether slot `i` holds a dropped unit.
@@ -247,7 +258,13 @@ mod tests {
     /// Runs `source` in a fresh agent; its completion as text, and the
     /// agent's live and installed units after a last collection.
     fn run(source: &str) -> (String, usize, usize) {
+        run_capped(source, super::MAX_UNITS)
+    }
+
+    /// The same, with at most `cap` units at once.
+    fn run_capped(source: &str, cap: usize) -> (String, usize, usize) {
         let mut agent = Agent::new(AgentOptions::default());
+        agent.set_unit_cap(cap);
         let text = agent.scope(|scope| match scope.run_script(source) {
             Ok(Outcome::Value(v)) => scope.to_text(v).unwrap_or_default(),
             Ok(Outcome::Threw(e)) => format!("threw {}", scope.to_text(e).unwrap_or_default()),
@@ -303,6 +320,30 @@ for (var i = 0; i < 300; i++) last = eval('((s) => s[0])`v' + i + '`');
         // their template objects given to another's site.
         assert_eq!(live, 11);
         assert!(all <= super::INSTALLS_PER_COLLECTION, "{all} slots");
+    }
+
+    /// Units held past the cap (the lead's, 2026-12-05): the install that
+    /// finds no slot, even after a collection, throws the out-of-memory
+    /// `RangeError` a script can catch, and once the units are let go
+    /// their slots serve again (under gc-stress too).
+    #[test]
+    fn units_held_past_the_cap_are_a_catchable_out_of_memory() {
+        let (text, live, all) = run_capped(
+            r#"var keep = [], caught = 'none';
+try {
+  for (var i = 0; i < 100; i++) keep.push(eval('(function () { return ' + i + '; })'));
+} catch (e) {
+  caught = (e instanceof RangeError) + ' ' + e.message + ' after ' + keep.length + ' ' + keep[6]();
+}
+keep = null;
+caught + ' | ' + eval('6 * 7') + ' ' + new Function('return 1')()"#,
+            8,
+        );
+        // The script's unit and seven evals' fill the eight slots.
+        assert_eq!(text, "true Out of memory after 7 6 | 42 1");
+        // Nothing refers to any of them once the script is done.
+        assert_eq!(live, 0);
+        assert_eq!(all, 8);
     }
 
     /// 100,000 evals keep the units flat: no more slots than a

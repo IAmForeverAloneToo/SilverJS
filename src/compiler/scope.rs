@@ -30,6 +30,8 @@ pub(crate) struct ScopeId(pub u32);
 pub(crate) enum ScopeKey {
     Program,
     Func(FuncId),
+    /// The body of a function whose parameters hold expressions.
+    Body(FuncId),
     /// A named function expression's own name, around its function.
     FuncName(FuncId),
     /// A block, a `for` statement's `let` or `const` head, a `switch`'s
@@ -50,6 +52,11 @@ pub(crate) enum ScopeKind {
     Function {
         arrow: bool,
     },
+    /// The body of a function whose parameters hold expressions: its own
+    /// variable environment (section 10.2.11, step 28), so that closures
+    /// in the parameters see none of its `var`s, and a direct eval in the
+    /// parameters declares its `var`s in the function's scope, outside it.
+    Body,
     FuncName {
         function: ScopeId,
     },
@@ -249,6 +256,20 @@ impl Analysis {
     /// `target` and the scopes around it count (a block function's `var`
     /// of Annex B, past the block's own binding).
     pub(crate) fn resolve_past(&self, from: ScopeId, name: &str, target: ScopeId) -> Resolved {
+        let depth = self.envs_between(from, target);
+        let mut r = self.resolve(target, name);
+        if let Place::Slot { depth: d, slot } = r.place {
+            r.place = Place::Slot {
+                depth: d + depth,
+                slot,
+            };
+        }
+        r
+    }
+
+    /// The environments made from `from` out to `target`, not counting
+    /// `target`'s own.
+    pub(crate) fn envs_between(&self, from: ScopeId, target: ScopeId) -> u32 {
         let mut depth = 0u32;
         let mut cur = from;
         while cur != target {
@@ -261,14 +282,7 @@ impl Analysis {
                 None => break,
             }
         }
-        let mut r = self.resolve(target, name);
-        if let Place::Slot { depth: d, slot } = r.place {
-            r.place = Place::Slot {
-                depth: d + depth,
-                slot,
-            };
-        }
-        r
+        depth
     }
 
     /// Where `name` resolves from `from`, as the code generator needs it.
@@ -487,7 +501,11 @@ impl<'a> Walker<'a> {
             }
             let vs = self.var_scope(block);
             // A function's `arguments` is never hoisted.
-            if &*name == "arguments" && matches!(self.a.scope(vs).kind, ScopeKind::Function { .. })
+            if &*name == "arguments"
+                && matches!(
+                    self.a.scope(vs).kind,
+                    ScopeKind::Function { .. } | ScopeKind::Body
+                )
             {
                 continue;
             }
@@ -514,6 +532,15 @@ impl<'a> Walker<'a> {
                 }
                 at = scope.parent;
             }
+            // A body's parameters are its function's, past it.
+            if ok
+                && self.a.scope(vs).kind == ScopeKind::Body
+                && let Some(p) = self.a.scope(vs).parent
+                && let Some(&i) = self.a.scope(p).names.get(&*name)
+                && self.a.scope(p).bindings[i as usize].kind == BindingKind::Param
+            {
+                ok = false;
+            }
             if !ok {
                 continue;
             }
@@ -527,7 +554,13 @@ impl<'a> Walker<'a> {
         loop {
             let scope = self.a.scope(s);
             match (scope.kind, scope.parent) {
-                (ScopeKind::Script | ScopeKind::Eval | ScopeKind::Function { .. }, _)
+                (
+                    ScopeKind::Script
+                    | ScopeKind::Eval
+                    | ScopeKind::Function { .. }
+                    | ScopeKind::Body,
+                    _,
+                )
                 | (_, None) => return s,
                 (_, Some(p)) => s = p,
             }
@@ -882,9 +915,17 @@ impl<'a> Walker<'a> {
         }
         self.current.push(fs);
         self.work.push(Item::Leave);
+        let body = has_parameter_expressions(ast, f)
+            .then(|| self.new_scope(ScopeKind::Body, Some(fs), index, ScopeKey::Body(id)));
+        if body.is_some() {
+            self.work.push(Item::Leave);
+        }
         match &f.body {
             Body::Block(stmts) => self.push_stmts(stmts),
             Body::Expr(e) => self.work.push(Item::Expr(*e)),
+        }
+        if let Some(b) = body {
+            self.work.push(Item::Enter(b));
         }
         // A parameter list that is not simple binds its parameters in
         // order, each uninitialized until its own element is (section
@@ -1113,12 +1154,41 @@ impl<'a> Walker<'a> {
         for (s, name) in &refs {
             self.mark(*s, name);
         }
+        // A body's `var arguments` starts as its function's arguments
+        // object (section 10.2.11, step 28.e): one made for it.
+        for si in 0..self.a.scopes.len() {
+            let scope = &self.a.scopes[si];
+            if scope.kind != ScopeKind::Body {
+                continue;
+            }
+            let Some(fs) = scope.parent else { continue };
+            if scope
+                .names
+                .get("arguments")
+                .is_some_and(|&i| scope.bindings[i as usize].kind == BindingKind::Var)
+                && self.a.scope(fs).kind == (ScopeKind::Function { arrow: false })
+            {
+                self.mark(fs, "arguments");
+            }
+        }
         for s in std::mem::take(&mut self.evals) {
             // A direct eval: its code may name any binding around it, and
             // a sloppy one may declare `var`s in its variable scope.
             let vs = self.var_scope(s);
             let func = self.a.scope(vs).func;
             let strict = self.a.functions[func as usize].strict;
+            // A sloppy eval whose variable scope is a function that has a
+            // body scope is in that function's parameters: a `var` of a
+            // parameter's name or of `arguments` there throws, a marker
+            // its eval finds.
+            let in_params = !strict
+                && matches!(self.a.scope(vs).kind, ScopeKind::Function { .. })
+                && self.a.functions[func as usize]
+                    .func
+                    .is_some_and(|f| self.a.keys.contains_key(&ScopeKey::Body(f)));
+            if in_params {
+                self.declare(vs, "%params", BindingKind::Var, 0, None, None);
+            }
             let scope = self.a.scope_mut(vs);
             if scope.kind != ScopeKind::Script {
                 scope.has_eval = true;
@@ -1242,4 +1312,39 @@ impl<'a> Walker<'a> {
             s.has_env = !s.slots.is_empty() || s.has_eval || s.kind == ScopeKind::With;
         }
     }
+}
+
+/// Whether a function's parameters hold an expression (a default value
+/// or a computed key, anywhere in their patterns): ECMA-262's
+/// ContainsExpression of its formal parameters.
+fn has_parameter_expressions(ast: &crate::ast::Ast, f: &crate::ast::Function) -> bool {
+    let mut work: Vec<PatId> = f.params.iter().map(|p| p.target).collect();
+    if f.params.iter().any(|p| p.default.is_some()) {
+        return true;
+    }
+    work.extend(f.rest);
+    while let Some(p) = work.pop() {
+        match &ast.pat(p).kind {
+            Pat::Ident(_) | Pat::Expr(_) => {}
+            Pat::Object { props, rest } => {
+                for prop in props {
+                    if prop.value.default.is_some() || matches!(prop.key, PropKey::Computed(_)) {
+                        return true;
+                    }
+                    work.push(prop.value.target);
+                }
+                work.extend(*rest);
+            }
+            Pat::Array { elems, rest } => {
+                for e in elems.iter().flatten() {
+                    if e.default.is_some() {
+                        return true;
+                    }
+                    work.push(e.target);
+                }
+                work.extend(*rest);
+            }
+        }
+    }
+    false
 }

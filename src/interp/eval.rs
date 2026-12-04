@@ -73,6 +73,22 @@ impl Agent {
                 _ => None,
             })
             .collect();
+        // An eval in a function's parameters (whose body has its own
+        // scope): the parameters' environment holds `arguments` too, which
+        // its `var`s may not shadow (section 19.2.1.3, step 3.d). The
+        // parameters are lexical there, until bound, and found below.
+        let is = |n: &[u16], s: &str| n.iter().copied().eq(s.encode_utf16());
+        if let Some((RefKind::Internal, e)) = var_env.as_reference()
+            && let Some((slots, _, _)) = self.env_names(e)
+            && slots.iter().any(|n| is(n, "%params"))
+            && slots.iter().any(|n| is(n, "arguments"))
+            && names.iter().any(|&(n, _)| is(n, "arguments"))
+        {
+            return Err(self.throw_error(
+                ErrorType::SyntaxError,
+                messages::already_declared("arguments"),
+            ));
+        }
         // A `var` may not be hoisted across a lexical binding of its name.
         for &(name, _) in &names {
             let mut at = context;

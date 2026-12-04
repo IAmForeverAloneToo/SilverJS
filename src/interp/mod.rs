@@ -160,6 +160,9 @@ pub(crate) struct Vm {
     pub dead_code: Rc<CompiledUnit>,
     /// Units installed since the last collection.
     pub installs: usize,
+    /// The most units held at once ([`units::MAX_UNITS`]; lower in a
+    /// test).
+    pub unit_cap: usize,
     pub stack: Vec<Value>,
     pub frames: Vec<Frame>,
     pub acc: Value,
@@ -227,6 +230,7 @@ impl Default for Vm {
                 stand_ins: None,
             }),
             installs: 0,
+            unit_cap: units::MAX_UNITS,
             stack: Vec::new(),
             frames: Vec::new(),
             acc: Value::UNDEFINED,
@@ -448,7 +452,10 @@ impl Agent {
     pub(crate) fn install(&mut self, unit: CompiledUnit, origin: Origin) -> Res<u32> {
         // Units are not on the heap: enough of them ask for a collection,
         // which drops those nothing refers to.
-        if self.vm.installs >= units::INSTALLS_PER_COLLECTION {
+        // So does a full table, before it is given up on.
+        if self.vm.installs >= units::INSTALLS_PER_COLLECTION
+            || (self.vm.free_units.is_empty() && self.vm.unit_slots.len() >= self.vm.unit_cap)
+        {
             self.collect();
         }
         self.vm.installs += 1;
@@ -1501,6 +1508,22 @@ impl Agent {
                         let k = r.u();
                         let key = self.key_constant(u, fi, k);
                         let context = self.top().context;
+                        let v = self.vm.acc;
+                        tri!(self.dynamic_set(context, key, v, strict), start);
+                    }
+                    Op::StaDynamicPast => {
+                        let (k, out) = (r.u(), r.u());
+                        let key = self.key_constant(u, fi, k);
+                        let mut context = self.top().context;
+                        for _ in 0..out {
+                            context = match context.as_reference() {
+                                Some((RefKind::Internal, e)) => match self.heap.internals.get(e) {
+                                    Some(InternalCell::Env(env)) => env.parent,
+                                    _ => Value::UNDEFINED,
+                                },
+                                _ => Value::UNDEFINED,
+                            };
+                        }
                         let v = self.vm.acc;
                         tri!(self.dynamic_set(context, key, v, strict), start);
                     }

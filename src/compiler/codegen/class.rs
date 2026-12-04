@@ -596,8 +596,16 @@ impl Gen<'_, '_> {
                 self.emit(Op::StaGlobal, &[n, ic]);
             }
             Place::Dynamic => {
+                // An eval's `var`, in its caller's variable environment:
+                // looked up from past the environments up to the eval's
+                // own, or the block's binding would be found first.
+                let out = self.a.envs_between(self.scope, vs);
                 self.pos(span);
-                self.emit(Op::StaDynamic, &[n]);
+                if out == 0 {
+                    self.emit(Op::StaDynamic, &[n]);
+                } else {
+                    self.emit(Op::StaDynamicPast, &[n, i64::from(out)]);
+                }
             }
             Place::Intrinsic | Place::GlobalThis => {}
         }

@@ -793,6 +793,9 @@ impl<'s, 'a> Gen<'s, 'a> {
                 self.store_loc(b.loc);
             }
         }
+        if let Some(bs) = self.a.key(ScopeKey::Body(fid)) {
+            self.enter_body(bs, f.span)?;
+        }
         if f.is_generator {
             self.op(Op::GeneratorStart);
         }
@@ -816,6 +819,55 @@ impl<'s, 'a> Gen<'s, 'a> {
         }
         self.op(Op::Return);
         Ok(())
+    }
+
+    /// The body's own scope of a function whose parameters hold
+    /// expressions, entered once they are bound (section 10.2.11, step
+    /// 28): its environment, if it has one, becomes the function's
+    /// variable environment; a `var` of a parameter's name (or of
+    /// `arguments`) starts with that binding's value, the others
+    /// undefined; its lexical bindings uninitialized and its functions
+    /// made.
+    fn enter_body(&mut self, bs: ScopeId, span: Span) -> R {
+        let fs = self.scope;
+        let mut copies = Vec::new();
+        for b in &self.a.scope(bs).bindings {
+            if b.kind != BindingKind::Var || b.func.is_some() {
+                continue;
+            }
+            let outer = self.a.scope(fs);
+            let shared = outer
+                .names
+                .get(&*b.name)
+                .and_then(|&i| outer.bindings.get(i as usize))
+                .is_some_and(|o| matches!(o.kind, BindingKind::Param | BindingKind::Arguments));
+            if shared {
+                copies.push((b.name.clone(), b.loc));
+            }
+        }
+        // Read before the body's environment is made, at the body's start
+        // (every parameter bound by then).
+        let at = Span::new(span.end, span.end);
+        let mut temps = Vec::with_capacity(copies.len());
+        for (name, loc) in &copies {
+            self.load_name(name, at, false)?;
+            let t = self.alloc();
+            self.reg_op(Op::Star, t);
+            temps.push((t, *loc));
+        }
+        if self.a.scope(bs).has_env {
+            let info = self.scope_info(bs);
+            self.emit(Op::CreateFunctionContext, &[info]);
+        }
+        self.scope = bs;
+        for &(t, loc) in &temps {
+            self.reg_op(Op::Ldar, t);
+            self.store_loc(loc);
+        }
+        for &(t, _) in temps.iter().rev() {
+            self.free(t);
+        }
+        self.init_bindings(bs)
     }
 
     /// Makes a closure of `fid` into the accumulator; `inferred` names

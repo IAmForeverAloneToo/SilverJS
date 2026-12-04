@@ -107,7 +107,9 @@ const NOT_RUN: &[&str] = &["tail-call-optimization", "error-stack-accessor"];
 /// environment's `has` asked once for each lookup, and a binding a
 /// strict write finds gone written anyway (each test run in Chrome 158
 /// with its harness, the J4.6c Test262 page, failing with SilverJS's
-/// message).
+/// message); and an eval's global `var`s and functions made one by one,
+/// so that a function whose global property cannot be defined leaves
+/// those made before it (the J4.6e Test262 page, Chrome 158.0.8127.108).
 const CHROME_CHOICES: &[&str] = &[
     "test/built-ins/Function/prototype/arguments/prop-desc.js",
     "test/built-ins/Function/prototype/caller-arguments/accessor-properties.js",
@@ -231,6 +233,10 @@ const CHROME_CHOICES: &[&str] = &[
     "test/language/statements/with/set-mutable-binding-idref-compound-assign-with-proxy-env.js",
     "test/language/statements/with/set-mutable-binding-idref-with-proxy-env.js",
     "test/language/statements/with/unscopables-inc-dec.js",
+    "test/language/eval-code/direct/non-definable-function-with-function.js",
+    "test/language/eval-code/direct/non-definable-function-with-variable.js",
+    "test/language/eval-code/indirect/non-definable-function-with-function.js",
+    "test/language/eval-code/indirect/non-definable-function-with-variable.js",
 ];
 
 /// How long one test may take before it is reported as a failure

@@ -631,3 +631,71 @@ fn private_names_read_as_the_reference_browser_gives_them() {
     let got: Vec<&str> = got.split('\n').collect();
     assert_eq!(got, want);
 }
+
+/// J4.6e (the J4.6 scopes probe, Chrome 158): a direct eval in parameter
+/// expressions, the body's own variable environment when the parameters
+/// hold expressions, and Annex B functions in eval code.
+const SCOPES_PROBE: &str = r#"// SilverJS's J4.6e probe: a direct eval in parameter expressions, the
+// body's own variable environment when the parameters hold expressions,
+// and Annex B functions in eval code. Each is [label, function]; the
+// page and SilverJS's shell run the same list.
+function err(f) { try { return 'no throw: ' + String(f()); } catch (e) { return e.constructor.name + ': ' + e.message; } }
+var cases = [
+  ['var arguments in params', function () { return err(function () { function f(p = eval("var arguments")) {} f(); }); }],
+  ['var arguments assign in params', function () { return err(function () { function f(p = eval("var arguments = 1")) {} f(); }); }],
+  ['function arguments in params', function () { return err(function () { function f(p = eval("function arguments() {}")) {} f(); }); }],
+  ['var param name in params', function () { return err(function () { function f(a, p = eval("var a")) {} f(); }); }],
+  ['var later param in params', function () { return err(function () { function f(p = eval("var b"), b) {} f(); }); }],
+  ['var other in params', function () { return err(function () { function f(p = eval("var z = 5"), q = () => z) { return q(); } return f(); }); }],
+  ['method var arguments', function () { return err(function () { var o = { m(p = eval("var arguments")) {} }; o.m(); }); }],
+  ['generator var arguments', function () { return err(function () { function* g(p = eval("var arguments")) {} g().next(); }); }],
+  ['generator call var arguments', function () { return err(function () { function* g(p = eval("var arguments")) {} g(); }); }],
+  ['async var arguments', function () { return err(function () { async function g(p = eval("var arguments")) {} var r = 'none'; g().catch(function (e) { r = e; }); return typeof g; }); }],
+  ['arrow var arguments', function () { return err(function () { var f = (p = eval("var arguments = 'param'"), q = () => arguments) => q(); return f(); }); }],
+  ['arrow let arguments body', function () { return err(function () { var f = (p = eval("var arguments = 'param'")) => { let arguments = 'local'; return arguments; }; return f(); }); }],
+  ['body var sees param', function () { return err(function () { function f(a, b = 1) { var a; return a; } return f(7); }); }],
+  ['body var shadows param closure', function () { return err(function () { function f(a, g = () => a) { var a = 2; return [a, g()].join(); } return f(1); }); }],
+  ['body var arguments', function () { return err(function () { function f(a = 1) { var arguments; return typeof arguments + arguments.length; } return f(1, 2); }); }],
+  ['body function arguments', function () { return err(function () { function f(a = 1) { function arguments() {} return typeof arguments; } return f(); }); }],
+  ['params closure no body var', function () { return err(function () { var x = 'outside'; function f(g = () => x) { var x = 'inside'; return g(); } return f(); }); }],
+  ['body eval var param name', function () { return err(function () { function f(a, b = 1) { eval("var a = 9"); return a; } return f(1); }); }],
+  ['body eval var after', function () { return err(function () { function f(a, g = () => a) { eval("var a = 9"); return [a, g()].join(); } return f(1); }); }],
+  ['eval block function', function () { return err(function () { var r; (function () { eval('{ function f() { f = 1; return "d"; } } r = typeof f;'); })(); return r; }); }],
+  ['eval block function call', function () { return err(function () { var a, b; (function () { eval('{ function f() { a = f; f = 123; b = f; return "d"; } } f();'); })(); return [typeof a, b].join(); }); }],
+  ['annex b param name', function () { return err(function () { function f(x, y = 1) { { function x() {} } return typeof x; } return f(5); }); }],
+  ['annex b simple param name', function () { return err(function () { function f(x) { { function x() {} } return typeof x; } return f(5); }); }],
+];
+function run() { return cases.map(function (c) { var r; try { r = c[1](); } catch (e) { r = 'threw ' + e; } return c[0] + ': ' + r; }); }
+run().join('\n')"#;
+
+#[test]
+fn parameter_and_body_scopes_read_as_the_reference_browser_gives_them() {
+    let want = [
+        r#"var arguments in params: SyntaxError: Identifier 'arguments' has already been declared"#,
+        r#"var arguments assign in params: SyntaxError: Identifier 'arguments' has already been declared"#,
+        r#"function arguments in params: SyntaxError: Identifier 'arguments' has already been declared"#,
+        r#"var param name in params: SyntaxError: Identifier 'a' has already been declared"#,
+        r#"var later param in params: SyntaxError: Identifier 'b' has already been declared"#,
+        r#"var other in params: no throw: 5"#,
+        r#"method var arguments: SyntaxError: Identifier 'arguments' has already been declared"#,
+        r#"generator var arguments: SyntaxError: Identifier 'arguments' has already been declared"#,
+        r#"generator call var arguments: SyntaxError: Identifier 'arguments' has already been declared"#,
+        r#"async var arguments: no throw: function"#,
+        r#"arrow var arguments: no throw: param"#,
+        r#"arrow let arguments body: no throw: local"#,
+        r#"body var sees param: no throw: 7"#,
+        r#"body var shadows param closure: no throw: 2,1"#,
+        r#"body var arguments: no throw: object2"#,
+        r#"body function arguments: no throw: function"#,
+        r#"params closure no body var: no throw: outside"#,
+        r#"body eval var param name: no throw: 9"#,
+        r#"body eval var after: no throw: 9,1"#,
+        r#"eval block function: no throw: function"#,
+        r#"eval block function call: no throw: function,123"#,
+        r#"annex b param name: no throw: number"#,
+        r#"annex b simple param name: no throw: number"#,
+    ];
+    let got = run(SCOPES_PROBE);
+    let got: Vec<&str> = got.split('\n').collect();
+    assert_eq!(got, want);
+}
