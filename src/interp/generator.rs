@@ -355,11 +355,7 @@ impl Agent {
             .stack
             .extend_from_slice(slots.get(SAVED..).unwrap_or(&[]));
         let args32 = u32::try_from(args).unwrap_or(u32::MAX);
-        let realm = self
-            .vm
-            .units
-            .get(unit as usize)
-            .map_or(self.vm.current, |u| u.realm);
+        let realm = self.vm.unit(unit).map_or(self.vm.current, |u| u.realm);
         let caller_realm = self.enter_realm(realm);
         self.vm.frames.push(Frame {
             unit,

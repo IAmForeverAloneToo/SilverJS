@@ -212,7 +212,7 @@ impl Agent {
 
     /// The UTF-8 offsets unit `u`'s lines begin at.
     fn line_starts(&self, u: u32) -> Vec<u32> {
-        let Some(installed) = self.vm.units.get(u as usize) else {
+        let Some(installed) = self.vm.unit(u) else {
             return vec![0];
         };
         installed
@@ -252,7 +252,7 @@ impl Agent {
     /// The line and column (both from 1, the column in UTF-16 units) of
     /// where function `f` of unit `u` stands at `pc`.
     fn line_column(&self, u: u32, f: u32, pc: u32) -> (usize, usize) {
-        let Some(installed) = self.vm.units.get(u as usize) else {
+        let Some(installed) = self.vm.unit(u) else {
             return (1, 1);
         };
         let offset = installed
@@ -277,7 +277,7 @@ impl Agent {
     /// <anonymous>:line:column`.
     fn location(&self, u: u32, f: u32, pc: u32, depth: usize) -> String {
         let (line, column) = self.line_column(u, f, pc);
-        match self.vm.units.get(u as usize).map(|i| &i.origin) {
+        match self.vm.unit(u).map(|i| &i.origin) {
             Some(Origin::Eval {
                 caller,
                 caller_name,
@@ -349,7 +349,7 @@ impl Agent {
                 _ => None,
             };
         }
-        let origin = self.vm.units.get(f.unit as usize).map(|i| &i.origin);
+        let origin = self.vm.unit(f.unit).map(|i| &i.origin);
         let from_string = matches!(origin, Some(Origin::Eval { .. }));
         let function_ctor = matches!(origin, Some(Origin::Eval { function: true, .. }));
         if f.func == 0 {
@@ -370,8 +370,7 @@ impl Agent {
         }
         let kind = self
             .vm
-            .units
-            .get(f.unit as usize)
+            .unit(f.unit)
             .and_then(|u| u.code.functions.get(f.func as usize))
             .map(|c| c.kind);
         kind == Some(crate::compiler::FunctionKind::Initializer)
@@ -633,8 +632,7 @@ impl Agent {
         f.native
             || self
                 .vm
-                .units
-                .get(f.unit as usize)
+                .unit(f.unit)
                 .and_then(|u| u.code.functions.get(f.func as usize))
                 .is_some_and(|c| c.strict)
     }
@@ -643,7 +641,7 @@ impl Agent {
         if f.native {
             return None;
         }
-        self.vm.units.get(f.unit as usize).map(|u| u.origin.clone())
+        self.vm.unit(f.unit).map(|u| u.origin.clone())
     }
 }
 
@@ -672,7 +670,7 @@ fn enclosing(agent: &Agent, f: &StackFrame) -> Option<(usize, usize)> {
     if f.native {
         return None;
     }
-    let installed = agent.vm.units.get(f.unit as usize)?;
+    let installed = agent.vm.unit(f.unit)?;
     let start = installed.code.functions.get(f.func as usize)?.span.0 as usize;
     let starts = agent.line_starts(f.unit);
     let line = starts.partition_point(|&s| s as usize <= start).max(1);
@@ -756,7 +754,7 @@ fn site_position(agent: &mut Agent, c: Call) -> Res<Value> {
     if f.native {
         return Ok(Value::int(0));
     }
-    let Some(installed) = agent.vm.units.get(f.unit as usize) else {
+    let Some(installed) = agent.vm.unit(f.unit) else {
         return Ok(Value::int(0));
     };
     let offset = installed

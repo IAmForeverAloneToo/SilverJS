@@ -52,8 +52,7 @@ fn is_sloppy_function(agent: &Agent, f: Value) -> bool {
     match agent.callable(f) {
         Some(Callable::Code { unit, func, .. }) => agent
             .vm
-            .units
-            .get(unit as usize)
+            .unit(unit)
             .and_then(|u| u.code.functions.get(func as usize))
             .is_some_and(|f| !f.strict && f.kind == crate::compiler::FunctionKind::Normal),
         _ => false,
@@ -290,11 +289,7 @@ impl Agent {
     pub(crate) fn function_source(&self, f: Value) -> Option<String> {
         Some(match self.callable(f)? {
             Callable::Code { unit, func, .. } => {
-                let code = self
-                    .vm
-                    .units
-                    .get(unit as usize)
-                    .map(|u| std::rc::Rc::clone(&u.code));
+                let code = self.vm.unit(unit).map(|u| std::rc::Rc::clone(&u.code));
                 code.and_then(|code| {
                     let f = code.functions.get(func as usize)?;
                     code.source
@@ -327,11 +322,7 @@ fn to_string(agent: &mut Agent, c: Call) -> Res<Value> {
     // A function of source made from a JavaScript string gives its lone
     // surrogates back.
     let stand_ins = match agent.callable(c.this) {
-        Some(Callable::Code { unit, .. }) => agent
-            .vm
-            .units
-            .get(unit as usize)
-            .and_then(|u| u.code.stand_ins),
+        Some(Callable::Code { unit, .. }) => agent.vm.unit(unit).and_then(|u| u.code.stand_ins),
         _ => None,
     };
     agent.new_string_units(&crate::source_units::units_of(&text, stand_ins))

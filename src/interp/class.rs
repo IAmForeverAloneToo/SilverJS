@@ -53,8 +53,7 @@ impl Agent {
     /// The kind of the code function `f` is, if it is one.
     pub(crate) fn code_kind(&self, unit: u32, func: u32) -> Option<FunctionKind> {
         self.vm
-            .units
-            .get(unit as usize)
+            .unit(unit)
             .and_then(|u| u.code.functions.get(func as usize))
             .map(|f| f.kind)
     }

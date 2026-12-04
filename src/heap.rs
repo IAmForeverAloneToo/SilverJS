@@ -754,6 +754,16 @@ impl Heap {
 }
 
 impl<T: Trace> Arena<T> {
+    /// The cells the last collection marked or made since: right after
+    /// one, the live ones (the dead wait for a lazy sweep).
+    pub(crate) fn cells(&self) -> impl Iterator<Item = &T> {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| self.marked(i))
+            .filter_map(|(_, s)| s.cell.as_ref())
+    }
+
     /// The cell at `index` whether or not the last collection marked it:
     /// for marking itself.
     fn get_raw(&self, index: u32) -> Option<&T> {

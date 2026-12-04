@@ -1213,8 +1213,7 @@ impl Agent {
             } else if let (Some((unit, scope)), Some(name)) = (scope, &name)
                 && let Some(info) = self
                     .vm
-                    .units
-                    .get(unit as usize)
+                    .unit(unit)
                     .and_then(|u| u.code.scopes.get(scope as usize))
                 && let Some(slot) = info.names.iter().position(|n| **n == **name)
             {
@@ -1343,8 +1342,7 @@ impl Agent {
         e.scope
             .and_then(|(unit, scope)| {
                 self.vm
-                    .units
-                    .get(unit as usize)?
+                    .unit(unit)?
                     .code
                     .scopes
                     .get(scope as usize)?
@@ -1379,8 +1377,7 @@ impl Agent {
     pub(crate) fn make_closure(&mut self, unit: u32, func: u32, env: Value) -> Res<Value> {
         let (kind, length, name) = match self
             .vm
-            .units
-            .get(unit as usize)
+            .unit(unit)
             .and_then(|u| u.code.functions.get(func as usize))
         {
             Some(f) => (f.kind, f.length, f.name.clone()),
@@ -1492,8 +1489,7 @@ impl Agent {
         if mapped {
             let map = self
                 .vm
-                .units
-                .get(frame.unit as usize)
+                .unit(frame.unit)
                 .and_then(|u| u.code.functions.get(frame.func as usize))
                 .map(|f| f.mapped.clone())
                 .unwrap_or_default();

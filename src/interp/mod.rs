@@ -25,6 +25,7 @@ mod class;
 mod eval;
 pub(crate) mod generator;
 mod iter;
+mod units;
 
 use iter::SpreadCall;
 pub(crate) mod messages;
@@ -78,6 +79,9 @@ pub(crate) struct Installed {
     /// The UTF-8 offsets its lines begin at, made when a frame of it is
     /// first shown.
     pub lines: std::cell::OnceCell<Vec<u32>>,
+    /// Its slot's generation, in its id's high bits: bumped when the
+    /// slot's unit is dropped, so an id kept past that is refused.
+    pub generation: u32,
 }
 
 /// Where a unit's source came from (its stack frames' locations).
@@ -144,7 +148,18 @@ pub(crate) struct Frame {
 
 /// The interpreter's state, which the agent owns.
 pub(crate) struct Vm {
-    pub units: Vec<Installed>,
+    /// The installed units' slots, read only through [`Vm::unit`] and
+    /// [`Vm::unit_mut`], which check an id's generation.
+    pub unit_slots: Vec<Installed>,
+    /// Units installed and not yet run (no frame or function refers to
+    /// them), which a collection keeps.
+    pub pinned_units: Vec<u32>,
+    /// The slots of dropped units, reused by the next installs.
+    pub free_units: Vec<u32>,
+    /// A dropped unit's code, shared by every free slot.
+    pub dead_code: Rc<CompiledUnit>,
+    /// Units installed since the last collection.
+    pub installs: usize,
     pub stack: Vec<Value>,
     pub frames: Vec<Frame>,
     pub acc: Value,
@@ -200,7 +215,18 @@ pub(crate) struct Vm {
 impl Default for Vm {
     fn default() -> Vm {
         Vm {
-            units: Vec::new(),
+            unit_slots: Vec::new(),
+            pinned_units: Vec::new(),
+            free_units: Vec::new(),
+            dead_code: Rc::new(CompiledUnit {
+                functions: Vec::new(),
+                scopes: Vec::new(),
+                globals: Vec::new(),
+                source: Box::default(),
+                eval: false,
+                stand_ins: None,
+            }),
+            installs: 0,
             stack: Vec::new(),
             frames: Vec::new(),
             acc: Value::UNDEFINED,
@@ -264,7 +290,7 @@ impl Vm {
         for realm in &self.realms {
             realm.trace(&mut out);
         }
-        for u in &self.units {
+        for u in &self.unit_slots {
             for s in &u.strings {
                 out.extend_from_slice(s);
             }
@@ -387,11 +413,7 @@ impl Agent {
         loop {
             match self.callable(at) {
                 Some(Callable::Code { unit, .. }) => {
-                    return self
-                        .vm
-                        .units
-                        .get(unit as usize)
-                        .map_or(self.vm.current, |u| u.realm);
+                    return self.vm.unit(unit).map_or(self.vm.current, |u| u.realm);
                 }
                 Some(Callable::Native { realm, .. }) => return realm,
                 // A proxy's target's (a revoked proxy's: the current).
@@ -417,56 +439,65 @@ impl Agent {
 
     /// The installed unit `u`'s code.
     fn unit_code(&self, u: u32) -> Option<Rc<CompiledUnit>> {
-        self.vm.units.get(u as usize).map(|i| Rc::clone(&i.code))
+        self.vm.unit(u).map(|i| Rc::clone(&i.code))
     }
 
     /// Installs a compiled unit: its strings made, its names interned.
+    /// It is pinned until the caller pushes its frame or gives up
+    /// ([`Agent::unpin_unit`]): until then nothing else refers to it.
     pub(crate) fn install(&mut self, unit: CompiledUnit, origin: Origin) -> Res<u32> {
-        let index = u32::try_from(self.vm.units.len()).unwrap_or(u32::MAX);
+        // Units are not on the heap: enough of them ask for a collection,
+        // which drops those nothing refers to.
+        if self.vm.installs >= units::INSTALLS_PER_COLLECTION {
+            self.collect();
+        }
+        self.vm.installs += 1;
         let code = Rc::new(unit);
-        self.vm.units.push(Installed {
+        let index = self.unit_slot(Installed {
             code: Rc::clone(&code),
             strings: Vec::new(),
             keys: Vec::new(),
             origin,
             lines: std::cell::OnceCell::new(),
             realm: self.vm.current,
-        });
+            generation: 0,
+        })?;
+        self.pin_unit(index);
+        let filled = self.fill_unit(index, &code);
+        if filled.is_err() {
+            self.unpin_unit(index);
+        }
+        filled.map(|()| index)
+    }
+
+    /// Unit `index`'s strings made and names interned, rooted as they
+    /// are made (an allocation may collect).
+    fn fill_unit(&mut self, index: u32, code: &CompiledUnit) -> Res<()> {
         for f in &code.functions {
-            let mut strings = Vec::with_capacity(f.constants.len());
             let mut keys = Vec::with_capacity(f.constants.len());
-            // Rooted as it fills: an allocation may collect.
-            if let Some(u) = self.vm.units.last_mut() {
-                u.strings.push(Vec::new());
+            if let Some(u) = self.vm.unit_mut(index) {
+                u.strings.push(Vec::with_capacity(f.constants.len()));
             }
             for c in &f.constants {
-                match c {
+                let (s, key) = match c {
                     Constant::String(units) => {
                         let s = self.new_string_units(units)?;
-                        strings.push(s);
-                        if let Some(u) = self.vm.units.last_mut()
-                            && let Some(last) = u.strings.last_mut()
-                        {
-                            last.push(s);
-                        }
-                        keys.push(Some(self.heap.atoms.key(units)));
+                        (s, Some(self.heap.atoms.key(units)))
                     }
-                    _ => {
-                        strings.push(Value::UNDEFINED);
-                        if let Some(u) = self.vm.units.last_mut()
-                            && let Some(last) = u.strings.last_mut()
-                        {
-                            last.push(Value::UNDEFINED);
-                        }
-                        keys.push(None);
-                    }
+                    _ => (Value::UNDEFINED, None),
+                };
+                if let Some(u) = self.vm.unit_mut(index)
+                    && let Some(last) = u.strings.last_mut()
+                {
+                    last.push(s);
                 }
+                keys.push(key);
             }
-            if let Some(u) = self.vm.units.last_mut() {
+            if let Some(u) = self.vm.unit_mut(index) {
                 u.keys.push(keys);
             }
         }
-        Ok(index)
+        Ok(())
     }
 
     /// Runs a compiled script in the agent's realm: its global
@@ -474,8 +505,11 @@ impl Agent {
     pub(crate) fn run_compiled(&mut self, unit: CompiledUnit, origin: Origin) -> Completion {
         let result = self.ensure_realm().and_then(|()| {
             let index = self.install(unit, origin)?;
-            self.global_declarations(index)?;
-            self.push_script_frame(index)?;
+            let pushed = self
+                .global_declarations(index)
+                .and_then(|()| self.push_script_frame(index));
+            self.unpin_unit(index);
+            pushed?;
             self.run_frames()
         });
         match result {
@@ -909,12 +943,7 @@ impl Agent {
         if self.vm.frames.len() >= MAX_FRAMES {
             return Err(self.throw_error(ErrorType::RangeError, messages::STACK_OVERFLOW));
         }
-        let Some((code, realm)) = self
-            .vm
-            .units
-            .get(unit as usize)
-            .map(|u| (Rc::clone(&u.code), u.realm))
-        else {
+        let Some((code, realm)) = self.vm.unit(unit).map(|u| (Rc::clone(&u.code), u.realm)) else {
             return Err(Abrupt::Throw);
         };
         let Some(f) = code.functions.get(func as usize) else {
@@ -1070,7 +1099,7 @@ impl Agent {
     /// The source text the instruction at `pc` evaluates (a callee, for
     /// "o.f is not a function").
     fn text_at(&self, unit: u32, func: u32, pc: u32) -> String {
-        let Some(code) = self.vm.units.get(unit as usize).map(|u| &u.code) else {
+        let Some(code) = self.vm.unit(unit).map(|u| &u.code) else {
             return String::new();
         };
         let Some(f) = code.functions.get(func as usize) else {
@@ -1114,7 +1143,7 @@ impl Agent {
     }
 
     fn constant(&mut self, unit: u32, func: u32, k: usize) -> Res<Value> {
-        let u = self.vm.units.get(unit as usize);
+        let u = self.vm.unit(unit);
         if let Some(s) = u
             .and_then(|u| u.strings.get(func as usize))
             .and_then(|s| s.get(k))
@@ -1151,8 +1180,7 @@ impl Agent {
         }
         let c = self
             .vm
-            .units
-            .get(unit as usize)
+            .unit(unit)
             .and_then(|u| u.code.functions.get(func as usize))
             .and_then(|f| f.constants.get(k))
             .cloned();
@@ -1210,8 +1238,7 @@ impl Agent {
     #[inline]
     fn key_constant(&self, unit: u32, func: u32, k: usize) -> PropertyKey {
         self.vm
-            .units
-            .get(unit as usize)
+            .unit(unit)
             .and_then(|u| u.keys.get(func as usize))
             .and_then(|k2| k2.get(k))
             .copied()
@@ -1253,8 +1280,7 @@ impl Agent {
     fn new_env(&mut self, unit: u32, scope: usize, parent: Value) -> Res<Value> {
         let lexical: Vec<bool> = self
             .vm
-            .units
-            .get(unit as usize)
+            .unit(unit)
             .and_then(|u| u.code.scopes.get(scope))
             .map(|s| s.lexical.clone())
             .unwrap_or_default();
@@ -2304,8 +2330,7 @@ impl Agent {
     fn name_text(&self, unit: u32, func: u32, k: usize) -> String {
         match self
             .vm
-            .units
-            .get(unit as usize)
+            .unit(unit)
             .and_then(|u| u.code.functions.get(func as usize))
             .and_then(|f| f.constants.get(k))
         {
@@ -2319,8 +2344,7 @@ impl Agent {
         match c {
             Callable::Code { unit, func, .. } => self
                 .vm
-                .units
-                .get(unit as usize)
+                .unit(unit)
                 .and_then(|u| u.code.functions.get(func as usize))
                 .is_some_and(|f| {
                     matches!(

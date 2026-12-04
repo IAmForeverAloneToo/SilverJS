@@ -180,6 +180,10 @@ impl Agent {
             .chain(self.vm.roots())
             .collect();
         self.heap.collect(roots);
+        // The units nothing refers to any more (the cells left are the
+        // live ones).
+        self.vm.installs = 0;
+        self.drop_dead_units();
         // The registries whose targets died: a cleanup job each.
         for i in std::mem::take(&mut self.heap.finalized) {
             let table = Value::reference(crate::value::RefKind::Internal, i);

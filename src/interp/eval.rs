@@ -52,13 +52,7 @@ impl Agent {
             return None;
         };
         let (unit, scope) = env.scope?;
-        let info = self
-            .vm
-            .units
-            .get(unit as usize)?
-            .code
-            .scopes
-            .get(scope as usize)?;
+        let info = self.vm.unit(unit)?.code.scopes.get(scope as usize)?;
         Some((info.names.clone(), info.lexical.clone(), env.parent))
     }
 
@@ -283,8 +277,7 @@ impl Agent {
         let frame = *self.top_frame().ok_or(Abrupt::Throw)?;
         let code = self
             .vm
-            .units
-            .get(frame.unit as usize)
+            .unit(frame.unit)
             .map(|u| std::rc::Rc::clone(&u.code));
         let Some(caller) = code
             .as_ref()
@@ -346,7 +339,23 @@ impl Agent {
         // The caller's variable environment: its function's, or the
         // global one for a script's top level.
         let var_env = frame.fn_context;
-        self.eval_declarations(&decls, frame.context, var_env)?;
+        let pushed = self.push_eval_frame(index, &decls, frame, kind, sloppy, var_env);
+        self.unpin_unit(index);
+        pushed
+    }
+
+    /// A direct eval's declarations made and its frame pushed, over its
+    /// caller's `frame`.
+    fn push_eval_frame(
+        &mut self,
+        index: u32,
+        decls: &[crate::compiler::GlobalDecl],
+        frame: super::Frame,
+        kind: FunctionKind,
+        sloppy: bool,
+        var_env: Value,
+    ) -> Res<()> {
+        self.eval_declarations(decls, frame.context, var_env)?;
         // Its `this` and `new.target`: the caller's (an arrow's, its
         // enclosing function's, kept in the environment).
         let (this, new_target) = if kind == FunctionKind::Arrow {
@@ -398,24 +407,29 @@ impl Agent {
             function: false,
         };
         let index = self.install(unit, origin)?;
-        self.eval_declarations(&decls, Value::UNDEFINED, Value::UNDEFINED)?;
-        if self.vm.reentry >= super::MAX_REENTRY {
-            return Err(self.throw_error(ErrorType::RangeError, messages::STACK_OVERFLOW));
-        }
-        let global = self.realm().global;
-        let args = self.vm.stack.len();
-        self.push_frame(
-            Value::UNDEFINED,
-            index,
-            0,
-            Value::UNDEFINED,
-            global,
-            args,
-            0,
-            Value::UNDEFINED,
-            false,
-            true,
-        )?;
+        let pushed = self
+            .eval_declarations(&decls, Value::UNDEFINED, Value::UNDEFINED)
+            .and_then(|()| {
+                if self.vm.reentry >= super::MAX_REENTRY {
+                    return Err(self.throw_error(ErrorType::RangeError, messages::STACK_OVERFLOW));
+                }
+                let global = self.realm().global;
+                let args = self.vm.stack.len();
+                self.push_frame(
+                    Value::UNDEFINED,
+                    index,
+                    0,
+                    Value::UNDEFINED,
+                    global,
+                    args,
+                    0,
+                    Value::UNDEFINED,
+                    false,
+                    true,
+                )
+            });
+        self.unpin_unit(index);
+        pushed?;
         self.vm.reentry += 1;
         let r = self.run_frames();
         self.vm.reentry -= 1;
