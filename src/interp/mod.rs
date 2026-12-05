@@ -726,7 +726,7 @@ impl Agent {
         args: &[Value],
         new_target: Option<Value>,
     ) -> Res<Value> {
-        if self.vm.reentry >= MAX_REENTRY {
+        if self.reentry_refused() {
             return Err(self.throw_error(ErrorType::RangeError, messages::STACK_OVERFLOW));
         }
         // The calling frame, if it is the one running (not waiting on a

@@ -426,7 +426,7 @@ impl Agent {
         let pushed = self
             .eval_declarations(&decls, Value::UNDEFINED, Value::UNDEFINED)
             .and_then(|()| {
-                if self.vm.reentry >= super::MAX_REENTRY {
+                if self.reentry_refused() {
                     return Err(self.throw_error(ErrorType::RangeError, messages::STACK_OVERFLOW));
                 }
                 let global = self.realm().global;

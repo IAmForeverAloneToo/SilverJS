@@ -110,6 +110,12 @@ pub struct Agent {
     pub(crate) shared_memory: bool,
     /// [`AgentOptions::web_platform`].
     pub(crate) web_platform: Option<&'static str>,
+    /// The bytes of the thread's stack its runs may use
+    /// ([`Agent::set_stack_limit`]); none: the re-entry count alone.
+    stack_limit: Option<usize>,
+    /// Where the embedder last entered the agent ([`Agent::scope`]): the
+    /// stack's address the limit is measured from (0: not yet).
+    stack_base: usize,
 }
 
 impl Agent {
@@ -127,6 +133,8 @@ impl Agent {
             vm: crate::interp::Vm::default(),
             shared_memory: options.shared_memory,
             web_platform: options.web_platform,
+            stack_limit: None,
+            stack_base: 0,
         }
     }
 
@@ -157,6 +165,50 @@ impl Agent {
         self.stress_count = 0;
     }
 
+    /// Sets the bytes the heap may hold from now on (J5.2g: a
+    /// browser's agent grows and shrinks its limit as its realms come and
+    /// go). An allocation past it collects first and fails if that does
+    /// not make room; what the heap holds already stays.
+    pub fn set_heap_limit(&mut self, bytes: usize) {
+        self.limit = bytes;
+    }
+
+    /// The bytes the heap may hold.
+    pub fn heap_limit(&self) -> usize {
+        self.limit
+    }
+
+    /// Sets how many bytes of the thread's stack the agent's runs may
+    /// use, measured from where the embedder entered it
+    /// ([`Agent::scope`]): native code starting a nested run (a getter, a
+    /// callback, an `eval`) past it throws the `RangeError` a run too deep
+    /// throws, "Maximum call stack size exceeded", which the script may
+    /// catch. `None`: the nested runs' count alone bounds them. Script
+    /// calling script never uses the thread's stack.
+    pub fn set_stack_limit(&mut self, bytes: Option<usize>) {
+        self.stack_limit = bytes;
+    }
+
+    /// Whether native code may start one more nested run: within the
+    /// count and the stack limit.
+    #[inline]
+    pub(crate) fn reentry_refused(&self) -> bool {
+        self.vm.reentry >= crate::interp::MAX_REENTRY
+            || (self.stack_limit.is_some() && self.stack_spent())
+    }
+
+    /// Whether the stack used since the embedder entered is past the
+    /// limit.
+    #[inline(never)]
+    fn stack_spent(&self) -> bool {
+        match self.stack_limit {
+            Some(limit) if self.stack_base != 0 => {
+                stack_address().abs_diff(self.stack_base) > limit
+            }
+            _ => false,
+        }
+    }
+
     /// Seeds `Math.random` (otherwise seeded from the clock at its first
     /// call), so that a run can be repeated.
     pub fn set_random_seed(&mut self, seed: u64) {
@@ -165,6 +217,7 @@ impl Agent {
 
     /// Runs `f` with a scope of its own; its locals are dropped after.
     pub fn scope<R>(&mut self, f: impl FnOnce(&mut Scope<'_>) -> R) -> R {
+        self.stack_base = stack_address();
         let base = self.handles.len();
         let mut scope = Scope { agent: self };
         let result = f(&mut scope);
@@ -913,4 +966,13 @@ impl<'a> Scope<'a> {
         let g = self.agent.realm().global;
         Ok(self.local(g))
     }
+}
+
+/// An address on the stack where this is called (the stack grows down
+/// on every target this builds for; the difference of two is what is
+/// read, either way).
+#[inline(never)]
+fn stack_address() -> usize {
+    let marker = 0u8;
+    std::hint::black_box(&marker) as *const u8 as usize
 }

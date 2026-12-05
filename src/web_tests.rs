@@ -473,3 +473,59 @@ fn the_interrupt_hook_reads_whose_script_runs() {
     agent.set_interrupt(Some(Box::new(|| true)));
     assert_eq!(classic_at(&mut agent, "for (;;);", a), "terminated");
 }
+
+#[test]
+fn the_heap_limit_changes_while_the_agent_lives() {
+    let mut agent = Agent::new(AgentOptions {
+        heap_limit: 64 << 20,
+        ..AgentOptions::default()
+    });
+    agent.set_heap_limit(4 << 20);
+    assert_eq!(agent.heap_limit(), 4 << 20);
+    let fill = "var a = []; try { for (var i = 0; i < 4096; i++) a.push(new Array(1024).fill(i)); \
+                'held ' + a.length } catch (e) { a = null; (e instanceof RangeError) + ' ' + i }";
+    let refused = run(&mut agent, fill);
+    assert!(refused.starts_with("true "), "{refused}");
+    agent.set_heap_limit(64 << 20);
+    assert_eq!(run(&mut agent, fill), "held 4096");
+    assert!(agent.heap_stats().bytes > 4 << 20);
+}
+
+#[test]
+fn the_stack_limit_bounds_native_code_starting_nested_runs() {
+    // Unbounded, 256 nested runs take more than a test thread's 2 MiB in
+    // a debug build: the reason for the limit.
+    let big = std::thread::Builder::new().stack_size(256 << 20);
+    let joined = big.spawn(|| {
+        let mut agent = web();
+        // How deep a native's callback and an indirect eval go before the
+        // RangeError; a direct eval's code runs in the caller's loop.
+        let deep = |agent: &mut Agent| {
+            [
+                "function f() { n++; return [0].map(f); }",
+                "function f() { n++; return (0, eval)('f()'); }",
+                "function f() { n++; return eval('f()'); }",
+            ]
+            .map(|f| {
+                let src = format!(
+                    "var n = 0; {f} try {{ f(); 'none' }} catch (e) {{ e.constructor.name + ': ' + e.message + ' ' + n }}"
+                );
+                let out = run(agent, &src);
+                let (message, n) = out.rsplit_once(' ').unwrap_or_else(|| panic!("{out}"));
+                assert_eq!(message, "RangeError: Maximum call stack size exceeded");
+                n.parse::<u32>().unwrap_or_else(|_| panic!("{out}"))
+            })
+        };
+        let unbounded = deep(&mut agent);
+        assert_eq!(unbounded[..2], [257, 257]);
+        agent.set_stack_limit(Some(96 << 10));
+        let bounded = deep(&mut agent);
+        for (b, u) in bounded[..2].iter().zip(&unbounded) {
+            assert!(*b >= 1 && b < u, "{bounded:?} {unbounded:?}");
+        }
+        assert_eq!(bounded[2], unbounded[2]);
+        agent.set_stack_limit(None);
+        assert_eq!(deep(&mut agent), unbounded);
+    });
+    assert!(joined.map(|t| t.join().is_ok()).unwrap_or(false));
+}

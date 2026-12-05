@@ -409,7 +409,7 @@ impl<'a> Scope<'a> {
             }
         };
         let agent = self.agent_mut();
-        if agent.vm.reentry >= crate::interp::MAX_REENTRY {
+        if agent.reentry_refused() {
             let _ = agent.throw_error(
                 ErrorType::RangeError,
                 crate::interp::messages::STACK_OVERFLOW,

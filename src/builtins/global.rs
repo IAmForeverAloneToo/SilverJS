@@ -1172,7 +1172,7 @@ impl Agent {
             }
             Err(e) => return Err(self.throw_error(ErrorType::SyntaxError, e.to_string())),
         };
-        if self.vm.reentry >= crate::interp::MAX_REENTRY {
+        if self.reentry_refused() {
             return Err(self.range_error(crate::interp::messages::STACK_OVERFLOW));
         }
         self.vm.reentry += 1;
