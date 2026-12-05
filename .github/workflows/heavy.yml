@@ -1,0 +1,180 @@
+name: Heavy
+
+# The long runs, off the developer's machine (the lead, 2026-12-05): the
+# whole Test262 run on Linux and Windows, every runtime fuzz target under
+# gc-stress with debug assertions, and every fuzz target plainly, each a
+# job of its own, in parallel. A red run here is a red main, fixed first
+# (as ci.yml's). Every action is pinned to a commit hash (the version
+# follows in a comment); the pins are moved by hand. The workflow token
+# can only read.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: "23 2 * * *"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test262:
+    # The checkout is fetched as upstream has it (tools/fetch_test262.sh,
+    # no line end conversion): on Windows this is what the CRLF fix is
+    # for. A newly failing test fails the job; a newly passing one is
+    # listed (the expectations are updated with the next step).
+    name: test262 (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: ./.github/actions/rust
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: The pinned revision
+        id: pin
+        shell: bash
+        run: |
+          rev=$(grep -o 'const REVISION: &str = "[0-9a-f]*"' src/bin/test262.rs | grep -o '[0-9a-f]\{40\}')
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        id: checkout
+        with:
+          path: test262-checkout
+          key: test262-${{ runner.os }}-${{ steps.pin.outputs.rev }}
+      - name: Fetch Test262
+        if: steps.checkout.outputs.cache-hit != 'true'
+        shell: bash
+        run: bash tools/fetch_test262.sh test262-checkout
+      - run: cargo build --release --bin test262 --locked
+      - name: Test262 run
+        shell: bash
+        run: |
+          set +e
+          ./target/release/test262 test262-checkout --run --threads 4 > test262.log 2>&1
+          code=$?
+          set -e
+          grep '^test262 (' test262.log || true
+          grep '^NEW PASS' test262.log || true
+          if [ "$code" -ge 2 ]; then
+            tail -n 20 test262.log
+            echo "the runner stopped (exit $code)"
+            exit 1
+          fi
+          if grep -q '^NEW FAILURE' test262.log; then
+            grep -A2 '^NEW FAILURE' test262.log
+            exit 1
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: failure()
+        with:
+          name: test262-${{ matrix.os }}-log
+          path: test262.log
+
+  fuzz-gc-stress:
+    # Each runtime target 50 minutes with a collection at every allocation
+    # and debug assertions on: a rooting mistake fails where it is, and a
+    # stale unit id (a unit dropped while something still named it) is
+    # looked for in the log as well as failing as a panic. An input may
+    # take minutes under gc-stress, hence the long per-input limit.
+    name: gc-stress fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      RUSTUP_TOOLCHAIN: nightly
+      FUZZ_TARGET_TRIPLE: x86_64-unknown-linux-gnu
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [silverjs_run, silverjs_gc, silverjs_buffers, silverjs_bigint, silverjs_date, silverjs_regexp, silverjs_modules]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master
+        with:
+          toolchain: nightly
+      - uses: taiki-e/install-action@e67fa11c4b9316fa714ddf0abed07a0c3143b95b # v2.87.4
+        with:
+          tool: cargo-fuzz@0.13.2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: fuzz
+          key: gc-stress
+      - uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+      - name: Fuzz under gc-stress
+        shell: bash
+        run: |
+          mkdir -p fuzz/corpus/${{ matrix.target }}
+          set +e
+          cargo fuzz run -a --features gc-stress --target "$FUZZ_TARGET_TRIPLE" ${{ matrix.target }} \
+            fuzz/corpus/${{ matrix.target }} fuzz/seeds/${{ matrix.target }} \
+            -- -max_total_time=3000 -max_len=4096 -rss_limit_mb=4096 -timeout=1800 \
+            -dict=fuzz/${{ matrix.target }}.dict > fuzz.log 2>&1
+          code=$?
+          set -e
+          tail -n 30 fuzz.log
+          if grep -q 'stale unit id' fuzz.log; then
+            echo "a stale unit id was named"
+            exit 1
+          fi
+          exit $code
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: failure()
+        with:
+          name: gc-stress-fuzz-${{ matrix.target }}
+          path: |
+            fuzz/artifacts
+            fuzz.log
+
+  fuzz:
+    # Each target 30 minutes as it ships (no gc-stress), growing the corpus
+    # ci.yml's minute starts from.
+    name: fuzz 30 min (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: nightly
+      FUZZ_TARGET_TRIPLE: x86_64-unknown-linux-gnu
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [silverjs_parse, silverjs_run, silverjs_gc, silverjs_buffers, silverjs_bigint, silverjs_date, silverjs_regexp, silverjs_modules]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master
+        with:
+          toolchain: nightly
+      - uses: taiki-e/install-action@e67fa11c4b9316fa714ddf0abed07a0c3143b95b # v2.87.4
+        with:
+          tool: cargo-fuzz@0.13.2
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: fuzz
+      - uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}-heavy
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+      - name: Fuzz
+        shell: bash
+        run: |
+          mkdir -p fuzz/corpus/${{ matrix.target }}
+          cargo fuzz run --target "$FUZZ_TARGET_TRIPLE" ${{ matrix.target }} \
+            fuzz/corpus/${{ matrix.target }} fuzz/seeds/${{ matrix.target }} \
+            -- -max_total_time=1800 -max_len=4096 -rss_limit_mb=2048 -timeout=30 \
+            -dict=fuzz/${{ matrix.target }}.dict
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: failure()
+        with:
+          name: fuzz-${{ matrix.target }}-crash
+          path: fuzz/artifacts
