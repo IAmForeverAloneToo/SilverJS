@@ -150,6 +150,7 @@ before the next step goes on.
 | J4.7b | +3% | +4% | calls +4% (closures had climbed to +14%: the job runner's module path inlined; made cold, +1%) |
 | J4.7c | +9% | +9% | calls +9%; the three 4 to 6 points over J4.7b (perf item below) |
 | J4.8 | +10% | +8% | prop_poly +8% (layout, as J4.7c's; the dispatch prologue's step next) |
+| J4.9 | -2% (aligned -10%) | +0% (aligned -1%) | the highest: string_branch, -2% (aligned +1%, ten rounds); every line at or under the anchor in both layouts |
 
 ### Perf item (J4.7c, for the cleanup step after modules)
 

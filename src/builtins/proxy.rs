@@ -458,9 +458,22 @@ impl Agent {
         Ok(r)
     }
 
-    /// `[[Get]]` of `o` with `receiver`, along the prototype chain.
+    /// `[[Get]]` of `o` with `receiver`, along the prototype chain: a
+    /// data property's value at once, the rest (a getter, a proxy, an
+    /// element) out of line, so that this inlines where it is called (it
+    /// is recursive through a proxy's target).
+    #[inline]
     pub(crate) fn o_get(&mut self, o: u32, key: PropertyKey, receiver: Value) -> Res<Value> {
         match self.heap.get(o, key) {
+            Got::Value(v) => Ok(v),
+            got => self.o_got(got, key, receiver),
+        }
+    }
+
+    /// [[Get]]'s rest, given what the heap found.
+    #[inline(never)]
+    fn o_got(&mut self, got: Got, key: PropertyKey, receiver: Value) -> Res<Value> {
+        match got {
             Got::Value(v) => Ok(v),
             Got::Getter(g) if g.is_undefined() => Ok(Value::UNDEFINED),
             Got::Getter(g) => {

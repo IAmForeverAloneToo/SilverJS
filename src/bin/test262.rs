@@ -1130,12 +1130,14 @@ fn main() {
         None => eprintln!("test262: cannot read the checkout's revision; the pin is {REVISION}"),
     }
     // A checkout whose line ends git converted (core.autocrlf) changes
-    // what the line-terminator tests read: the files must be upstream's
-    // bytes (`* -text` in the checkout's .git/info/attributes).
+    // what the line-terminator tests read: its results would be wrong,
+    // so it is refused. tools/fetch_test262.sh fetches one as upstream
+    // has it.
     if std::fs::read(root.join("harness/assert.js")).is_ok_and(|b| b.contains(&b'\r')) {
         eprintln!(
-            "test262: the checkout's line ends were converted to CRLF; check it out again with `* -text` in .git/info/attributes"
+            "test262: the checkout's line ends were converted to CRLF; fetch it with tools/fetch_test262.sh (or check it out again with `* -text` in .git/info/attributes)"
         );
+        std::process::exit(2);
     }
     let mut tests = Vec::new();
     for r in ROOTS {
