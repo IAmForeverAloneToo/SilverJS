@@ -272,6 +272,35 @@ impl Agent {
         (line, column + 1)
     }
 
+    /// Where `thrown`, the exception last thrown, was thrown (J5.2h): its
+    /// script's URL, and the line and column (from 1, the column in
+    /// UTF-16 units) of its `throw`, or of the operation that threw it;
+    /// code from a string by its own line and column, the URL its
+    /// maker's. `None` for another value, or where its code has gone.
+    pub(crate) fn thrown_place(&self, thrown: Value) -> Option<(String, u32, u32)> {
+        let (value, u, f, pc) = self.thrown;
+        if value != thrown || value == Value::HOLE {
+            return None;
+        }
+        crate::interp::live(&self.vm.unit_slots, u)?;
+        let (line, column) = self.line_column(u, f, pc);
+        let mut unit = u;
+        for _ in 0..MAX_EVAL_DEPTH {
+            match &crate::interp::live(&self.vm.unit_slots, unit)?.origin {
+                Origin::Script(url) => {
+                    let n = |x: usize| u32::try_from(x).unwrap_or(u32::MAX);
+                    return Some((url.to_string(), n(line), n(column)));
+                }
+                Origin::Eval {
+                    caller: Some((c, _, _)),
+                    ..
+                } => unit = *c,
+                Origin::Eval { caller: None, .. } => return None,
+            }
+        }
+        None
+    }
+
     /// Where function `f` of unit `u` stands at `pc`: `url:line:column`,
     /// or for code from a string `eval at caller (its location),
     /// <anonymous>:line:column`.

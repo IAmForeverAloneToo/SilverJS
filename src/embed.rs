@@ -715,6 +715,17 @@ impl<'a> Scope<'a> {
         Some(self.lift(r))
     }
 
+    /// Where `thrown`, an exception a run threw and did not catch, was
+    /// thrown (J5.2h): its script's URL and the line and column (from 1,
+    /// the column in UTF-16 units) of its `throw`, or of the operation
+    /// that threw it, as the reference browser places an uncaught
+    /// exception in its `error` event; code a string compiled by its own
+    /// line and column. `None` for a value not the last thrown.
+    pub fn thrown_at(&self, thrown: Local<'_>) -> Option<(String, u32, u32)> {
+        let v = self.value_of(thrown);
+        self.agent_ref().thrown_place(v)
+    }
+
     /// Whether a job is queued.
     pub fn has_jobs(&self) -> bool {
         !self.agent_ref().vm.jobs.is_empty()

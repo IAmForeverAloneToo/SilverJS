@@ -529,3 +529,43 @@ fn the_stack_limit_bounds_native_code_starting_nested_runs() {
     });
     assert!(joined.map(|t| t.join().is_ok()).unwrap_or(false));
 }
+
+/// J5.2h: where an uncaught exception was thrown, as Chrome
+/// 158.0.8127.108 places it in the window's `error` event (the j54e
+/// probe, each script its own file): a property of null at the property,
+/// an error made and thrown at its `throw`, one thrown in a built-in's
+/// callback at that `throw`, a rethrow at the rethrow, and code a string
+/// compiled at its own line and column.
+#[test]
+fn an_uncaught_exception_is_placed_where_it_was_thrown() {
+    let mut agent = web();
+    for (file, source, line, column) in [
+        ("one.js", "null.x", 1, 6),
+        ("two.js", "\nthrow new RangeError('r')", 2, 1),
+        (
+            "three.js",
+            "[1].map(function () { throw new TypeError('m'); });",
+            1,
+            23,
+        ),
+        (
+            "four.js",
+            "try { throw new Error('a'); } catch (e) {\n  throw e;\n}",
+            2,
+            3,
+        ),
+        ("five.js", "eval('1 +\\n  null.y');\n", 2, 8),
+    ] {
+        let url = format!("http://127.0.0.1:PORT/{file}");
+        let placed = agent.scope(|scope| match scope.run_classic(source, &url) {
+            crate::embed::Classic::Threw(e) => scope.thrown_at(e),
+            _ => panic!("{file} threw"),
+        });
+        assert_eq!(placed, Some((url.clone(), line, column)), "{file}");
+    }
+    // A value not the last thrown has no place.
+    agent.scope(|scope| {
+        let other = scope.number(1.0);
+        assert_eq!(scope.thrown_at(other), None);
+    });
+}

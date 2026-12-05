@@ -37,7 +37,7 @@ use std::rc::Rc;
 
 pub(crate) use messages::ErrorType;
 pub(crate) use realm::Realm;
-pub(crate) use units::installed;
+pub(crate) use units::{installed, live};
 
 use crate::agent::Agent;
 use crate::compiler::{CompiledUnit, Constant, FunctionKind, GlobalDecl, Op};
@@ -1094,6 +1094,15 @@ impl Agent {
     /// throw out of an async function rejects its promise instead, which
     /// its caller gets (`Some`: the run's value, its entry frame gone).
     fn unwind(&mut self, abrupt: Abrupt) -> Res<Option<Value>> {
+        // Where an exception is first thrown, as the reference browser
+        // reports an uncaught one (J5.2h): the frame it starts from; the
+        // same exception unwinding on through a native's caller keeps it.
+        if abrupt == Abrupt::Throw
+            && self.thrown.0 != self.vm.exception
+            && let Some(f) = self.vm.frames.last()
+        {
+            self.thrown = (self.vm.exception, f.unit, f.func, f.pc);
+        }
         loop {
             let Some(frame) = self.vm.frames.last().copied() else {
                 return Err(abrupt);
@@ -2334,6 +2343,8 @@ impl Agent {
             }
             Op::Throw => {
                 self.vm.exception = self.vm.acc;
+                // A `throw` is its exception's place, a rethrow's its own.
+                self.thrown.0 = Value::HOLE;
                 if let Some(top) = self.vm.frames.last_mut() {
                     top.pc = start as u32;
                 }

@@ -56,6 +56,14 @@ fn stale(id: u32) {
     }
 }
 
+/// Unit `id` if it is still installed, asked of an id that may be stale
+/// (a thrown exception's place, kept past a collection).
+pub(crate) fn live(slots: &[super::Installed], id: u32) -> Option<&super::Installed> {
+    slots
+        .get(index_of(id))
+        .filter(|u| u.generation == generation_of(id))
+}
+
 /// Unit `id` among the installed units `slots`, if it is still there.
 pub(crate) fn installed(slots: &[super::Installed], id: u32) -> Option<&super::Installed> {
     let u = slots.get(index_of(id))?;

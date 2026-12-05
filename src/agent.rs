@@ -116,6 +116,10 @@ pub struct Agent {
     /// Where the embedder last entered the agent ([`Agent::scope`]): the
     /// stack's address the limit is measured from (0: not yet).
     stack_base: usize,
+    /// The exception last thrown and where (its unit, function and pc):
+    /// the embedder's report of an uncaught one places it as the
+    /// reference browser does, at its `throw` (J5.2h). `HOLE` for none.
+    pub(crate) thrown: (Value, u32, u32, u32),
 }
 
 impl Agent {
@@ -135,6 +139,7 @@ impl Agent {
             web_platform: options.web_platform,
             stack_limit: None,
             stack_base: 0,
+            thrown: (Value::HOLE, 0, 0, 0),
         }
     }
 
@@ -240,6 +245,7 @@ impl Agent {
             .copied()
             .chain(strong)
             .chain(self.vm.roots())
+            .chain(std::iter::once(self.thrown.0))
             .collect();
         self.heap.collect(roots);
         // The units nothing refers to any more (the cells left are the
