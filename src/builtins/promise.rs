@@ -336,6 +336,22 @@ impl Agent {
                 taken
             })
             .unwrap_or_default();
+        // HostPromiseRejectionTracker(promise, "reject") for one no
+        // handler has seen (section 27.2.1.7, step 7).
+        if state == REJECTED
+            && self
+                .heap
+                .objects
+                .get(o)
+                .and_then(|c| c.internal().get(HANDLED).copied())
+                != Some(Value::TRUE)
+        {
+            crate::embed::call_rejection_hook(
+                self,
+                promise,
+                crate::embed::RejectionOperation::Reject,
+            );
+        }
         for r in reactions.chunks(REACTION_LEN) {
             let at = |i: usize| r.get(i).copied().unwrap_or(Value::UNDEFINED);
             let handler = if state == FULFILLED { at(0) } else { at(1) };
@@ -396,11 +412,21 @@ impl Agent {
             });
             return;
         }
-        self.heap.with_internal_slots(o, |s| {
-            if let Some(h) = s.get_mut(HANDLED) {
-                *h = Value::TRUE;
-            }
-        });
+        let was_handled = self
+            .heap
+            .with_internal_slots(o, |s| match s.get_mut(HANDLED) {
+                Some(h) => std::mem::replace(h, Value::TRUE) == Value::TRUE,
+                None => true,
+            });
+        // HostPromiseRejectionTracker(promise, "handle"): a rejected one's
+        // first handler (section 27.2.5.4.1, step 12).
+        if state == REJECTED && was_handled == Some(false) {
+            crate::embed::call_rejection_hook(
+                self,
+                promise,
+                crate::embed::RejectionOperation::Handle,
+            );
+        }
         self.vm.jobs.push_back(Job::Reaction {
             handler: if state == FULFILLED { f } else { r },
             argument: result,
@@ -528,6 +554,12 @@ impl Agent {
     }
 
     // Jobs.
+
+    /// Runs the first job queued, if one is: what it ended with.
+    pub(crate) fn run_one_job(&mut self) -> Option<Res<()>> {
+        let job = self.vm.jobs.pop_front()?;
+        Some(self.run_job(job))
+    }
 
     /// Runs the queued jobs until none is left, those they queue too;
     /// stops at a termination. The jobs' own throws settle promises; one

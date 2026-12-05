@@ -255,3 +255,105 @@ fn a_classic_script_leaves_its_jobs_to_the_caller() {
         "value 42,SyntaxError"
     );
 }
+
+#[test]
+fn the_rejection_tracker_hears_of_each_unhandled_rejection_and_its_handling() {
+    use crate::embed::RejectionOperation;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let mut agent = web();
+    let heard: Rc<RefCell<Vec<String>>> = Rc::default();
+    let h = Rc::clone(&heard);
+    agent.scope(|scope| {
+        scope.set_rejection_hook(move |scope, p, op| {
+            let reason = scope
+                .promise_state(p)
+                .map(|(_, r)| scope.to_text(r).unwrap_or_default())
+                .unwrap_or_default();
+            let op = match op {
+                RejectionOperation::Reject => "reject",
+                RejectionOperation::Handle => "handle",
+            };
+            h.borrow_mut().push(format!("{op} {reason}"));
+        });
+    });
+    run(
+        &mut agent,
+        "var p = Promise.reject('a'); p.catch(() => {}); \
+         new Promise((_, r) => r('b')); \
+         Promise.reject('c').then(null, () => {}); \
+         (async () => { throw 'd'; })(); \
+         Promise.resolve('e').then(() => {});",
+    );
+    assert_eq!(
+        *heard.borrow(),
+        [
+            "reject a", "handle a", "reject b", "reject c", "handle c", "reject d"
+        ]
+    );
+}
+
+#[test]
+fn the_embedder_makes_settles_and_checks_promises_and_runs_jobs_one_at_a_time() {
+    let mut agent = web();
+    agent.scope(|scope| {
+        let global = scope.global_object().unwrap_or_else(|_| panic!("global"));
+        for name in ["q", "r"] {
+            let p = scope
+                .new_promise()
+                .unwrap_or_else(|_| panic!("new_promise"));
+            let key = scope.key(name);
+            assert!(scope.define_property(global, key, crate::agent::PropertyDescriptor::data(p)));
+        }
+    });
+    run(
+        &mut agent,
+        "globalThis.log = []; q.then(v => log.push('q ' + v)); r.catch(e => log.push('r ' + e)); \
+         globalThis.t = { then(f) { f('via then'); } };",
+    );
+    agent.scope(|scope| {
+        let (q, r, t) = (named(scope, "q"), named(scope, "r"), named(scope, "t"));
+        assert!(scope.resolve_promise(q, t).is_ok());
+        let no = scope.string("no").unwrap_or_else(|_| panic!("string"));
+        assert!(scope.reject_promise(r, no).is_ok());
+        // Settled already: left as it is.
+        let again = scope.string("again").unwrap_or_else(|_| panic!("string"));
+        assert!(scope.reject_promise(r, again).is_ok());
+        let reason = scope.promise_state(r).map(|(_, v)| v);
+        let reason = reason.map(|v| scope.to_text(v).unwrap_or_default());
+        assert_eq!(reason.as_deref(), Some("no"));
+        assert!(scope.is_promise(q) && !scope.is_promise(t));
+        assert!(scope.has_jobs());
+        let mut ran = 0;
+        while let Some(done) = scope.run_job() {
+            assert!(done.is_ok());
+            ran += 1;
+        }
+        // The thenable's job, then r's reaction, then the one it queued.
+        assert_eq!(ran, 3);
+        assert!(!scope.has_jobs());
+    });
+    assert_eq!(run(&mut agent, "log.join()"), "r no,q via then");
+    assert_eq!(
+        run(
+            &mut agent,
+            "globalThis.px = new Proxy({}, {}); globalThis.er = new RangeError('x'); \
+             globalThis.fake = { name: 'Error', message: 'x' }; 1"
+        ),
+        "1"
+    );
+    agent.scope(|scope| {
+        let (px, er, fake) = (named(scope, "px"), named(scope, "er"), named(scope, "fake"));
+        assert!(scope.is_proxy(px) && !scope.is_proxy(er));
+        assert!(scope.is_error(er) && !scope.is_error(fake) && !scope.is_error(px));
+    });
+}
+
+/// The global object's property `name`.
+fn named<'s>(scope: &mut crate::agent::Scope<'s>, name: &str) -> crate::agent::Local<'s> {
+    let global = scope.global_object().unwrap_or_else(|_| panic!("global"));
+    let key = scope.key(name);
+    scope
+        .get_property(global, key)
+        .unwrap_or_else(|_| panic!("{name}"))
+}

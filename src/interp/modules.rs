@@ -113,6 +113,9 @@ pub(crate) struct ModuleHost {
     pub next_import: u64,
     pub import_hook: Option<std::rc::Rc<crate::embed::ImportHook>>,
     pub meta_hook: Option<std::rc::Rc<crate::embed::ImportMetaHook>>,
+    /// The embedder's promise rejection tracker (J5.2e): kept here with
+    /// its other hooks, out of the interpreter's own fields.
+    pub rejection_hook: Option<std::rc::Rc<crate::embed::RejectionHook>>,
 }
 
 impl ModuleHost {

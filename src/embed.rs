@@ -131,6 +131,35 @@ pub type ImportHook = dyn for<'s> Fn(&mut Scope<'s>, ImportRequest<'s>) -> JsRes
 /// (a browser's `url` and `resolve`).
 pub type ImportMetaHook = dyn for<'s> Fn(&mut Scope<'s>, Local<'s>, Local<'s>) -> JsResult<'s, ()>;
 
+/// What the promise rejection tracker is told (HTML section 8.1.7.2,
+/// HostPromiseRejectionTracker's operation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RejectionOperation {
+    /// A promise was rejected with no handler.
+    Reject,
+    /// A handler was added to a promise rejected with none.
+    Handle,
+}
+
+/// The embedder's promise rejection tracker (J5.2e): given each promise
+/// rejected with no handler, and each that gets one later, for its
+/// unhandled-rejection report.
+pub type RejectionHook = dyn for<'s> Fn(&mut Scope<'s>, Local<'s>, RejectionOperation);
+
+/// Calls the embedder's rejection tracker for `promise`.
+pub(crate) fn call_rejection_hook(agent: &mut Agent, promise: Value, op: RejectionOperation) {
+    let Some(hook) = agent.vm.module_host.rejection_hook.clone() else {
+        return;
+    };
+    let base = agent.handles_len();
+    {
+        let mut scope = Scope::over(agent);
+        let p = scope.local_of(promise);
+        hook(&mut scope, p, op);
+    }
+    agent.truncate_handles(base);
+}
+
 /// Calls the embedder's import hook with request `id`.
 pub(crate) fn call_import_hook(
     agent: &mut Agent,
@@ -629,6 +658,86 @@ impl<'a> Scope<'a> {
         };
         let r = self.agent_mut().finish_import(id.0, result);
         self.lift(r)
+    }
+
+    /// Sets the promise rejection tracker (see [`RejectionHook`]).
+    pub fn set_rejection_hook<F>(&mut self, hook: F)
+    where
+        F: for<'s> Fn(&mut Scope<'s>, Local<'s>, RejectionOperation) + 'static,
+    {
+        self.agent_mut().vm.module_host.rejection_hook = Some(Rc::new(hook));
+    }
+
+    /// A new pending promise, which [`Scope::resolve_promise`] or
+    /// [`Scope::reject_promise`] settles (J5.2e).
+    pub fn new_promise(&mut self) -> JsResult<'a, Local<'a>> {
+        self.realm_ready()?;
+        let r = self.agent_mut().new_promise();
+        let v = self.lift(r)?;
+        Ok(self.local_of(v))
+    }
+
+    /// Resolves `promise` with `value`, as its resolve function would: a
+    /// thenable followed. Nothing for a promise settled already.
+    pub fn resolve_promise(&mut self, promise: Local<'_>, value: Local<'_>) -> JsResult<'a, ()> {
+        let (p, v) = (self.value_of(promise), self.value_of(value));
+        if self
+            .agent_mut()
+            .promise_state(p)
+            .is_none_or(|(s, _)| s != 0)
+        {
+            return Ok(());
+        }
+        let r = self.agent_mut().resolve_promise(p, v);
+        self.lift(r)
+    }
+
+    /// Rejects `promise` with `reason`. Nothing for a promise settled
+    /// already.
+    pub fn reject_promise(&mut self, promise: Local<'_>, reason: Local<'_>) -> JsResult<'a, ()> {
+        let (p, v) = (self.value_of(promise), self.value_of(reason));
+        if self
+            .agent_mut()
+            .promise_state(p)
+            .is_none_or(|(s, _)| s != 0)
+        {
+            return Ok(());
+        }
+        let r = self.agent_mut().reject_promise(p, v);
+        self.lift(r)
+    }
+
+    /// Runs the first job queued: `None` with none queued, else whether it
+    /// threw, what it threw given back for the embedder to report (J5.2e:
+    /// a browser checks its budget between jobs).
+    pub fn run_job(&mut self) -> Option<JsResult<'a, ()>> {
+        let r = self.agent_mut().run_one_job()?;
+        Some(self.lift(r))
+    }
+
+    /// Whether a job is queued.
+    pub fn has_jobs(&self) -> bool {
+        !self.agent_ref().vm.jobs.is_empty()
+    }
+
+    /// Whether `v` is a proxy.
+    pub fn is_proxy(&self, v: Local<'_>) -> bool {
+        self.object_kind(v) == Some(crate::object::ObjectKind::Proxy)
+    }
+
+    /// Whether `v` is an error (has `[[ErrorData]]`).
+    pub fn is_error(&self, v: Local<'_>) -> bool {
+        self.object_kind(v) == Some(crate::object::ObjectKind::Error)
+    }
+
+    /// Whether `v` is a promise.
+    pub fn is_promise(&self, v: Local<'_>) -> bool {
+        self.object_kind(v) == Some(crate::object::ObjectKind::Promise)
+    }
+
+    fn object_kind(&self, v: Local<'_>) -> Option<crate::object::ObjectKind> {
+        let o = self.value_of(v).as_object()?;
+        Some(self.agent_ref().heap.objects.get(o)?.kind())
     }
 
     /// Runs the jobs queued (promise reactions, finished imports' steps)
