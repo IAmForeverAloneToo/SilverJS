@@ -39,6 +39,11 @@ pub struct AgentOptions {
     /// Whether its realms' global objects have `SharedArrayBuffer`, as a
     /// cross-origin isolated page's has; off, as on any other page.
     pub shared_memory: bool,
+    /// For a browser's agent (J5.2b): the web platform's `DOMException`,
+    /// `atob` and `btoa` on its realms' global objects, their messages
+    /// naming this interface (`Window`, a worker's global scope's). Off
+    /// (`None`): ECMAScript's globals alone.
+    pub web_platform: Option<&'static str>,
 }
 
 impl Default for AgentOptions {
@@ -46,6 +51,7 @@ impl Default for AgentOptions {
         AgentOptions {
             heap_limit: 256 << 20,
             shared_memory: false,
+            web_platform: None,
         }
     }
 }
@@ -102,6 +108,8 @@ pub struct Agent {
     pub(crate) vm: crate::interp::Vm,
     /// [`AgentOptions::shared_memory`].
     pub(crate) shared_memory: bool,
+    /// [`AgentOptions::web_platform`].
+    pub(crate) web_platform: Option<&'static str>,
 }
 
 impl Agent {
@@ -118,6 +126,7 @@ impl Agent {
             stress_count: 0,
             vm: crate::interp::Vm::default(),
             shared_memory: options.shared_memory,
+            web_platform: options.web_platform,
         }
     }
 

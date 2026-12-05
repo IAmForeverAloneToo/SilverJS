@@ -20,6 +20,7 @@ mod binary;
 mod collection;
 pub(crate) mod date;
 mod disposable;
+mod dom_exception;
 pub(crate) use disposable::Step;
 mod error;
 mod from_async;
@@ -232,6 +233,9 @@ const TABLES: &[&[Entry]] = &[
     regexp::REGEXP,
     regexp::REGEXP_PROTO,
     regexp::STRING_ITERATOR_PROTO,
+    dom_exception::DOM_EXCEPTION,
+    dom_exception::DOM_EXCEPTION_PROTO,
+    dom_exception::WEB_GLOBAL,
 ];
 
 /// The tables' indices.
@@ -311,6 +315,9 @@ pub(crate) mod table {
     pub const REGEXP: u32 = 72;
     pub const REGEXP_PROTO: u32 = 73;
     pub const REGEXP_STRING_ITERATOR_PROTO: u32 = 74;
+    pub const DOM_EXCEPTION: u32 = 75;
+    pub const DOM_EXCEPTION_PROTO: u32 = 76;
+    pub const WEB_GLOBAL: u32 = 77;
 }
 
 /// How native `id` resumes a generator, if it is `%GeneratorPrototype%`'s

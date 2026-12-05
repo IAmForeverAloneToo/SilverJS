@@ -288,6 +288,17 @@ impl<'a> Scope<'a> {
         Ok(String::from_utf16_lossy(&units))
     }
 
+    /// A `DOMException` of `name` with `message`, as a native of a
+    /// browser's throws one (`Err(Thrown::Value(e))`): its stack where it
+    /// was made (J5.2b). The agent's realms have the constructor whether
+    /// or not their global objects show it.
+    pub fn new_dom_exception(&mut self, name: &str, message: &str) -> JsResult<'a, Local<'a>> {
+        self.realm_ready()?;
+        let r = self.agent_mut().new_dom_exception(name, message);
+        let v = self.lift(r)?;
+        Ok(self.local_of(v))
+    }
+
     /// ToNumber (ECMA-262 section 7.1.4): an object's `valueOf` or
     /// `toString` may run, and what it throws comes back.
     pub fn to_number(&mut self, v: Local<'_>) -> JsResult<'a, f64> {

@@ -161,6 +161,9 @@ pub(crate) enum ObjectKind {
     SetIterator,
     /// A `WeakRef` (section 26.1): a weak table of its one target.
     WeakRef,
+    /// A `DOMException` (J5.2b): its name and message in its internal
+    /// slots.
+    DomException,
     /// A `FinalizationRegistry` (section 26.2): its registry table.
     FinalizationRegistry,
     /// An `ArrayBuffer` (section 25.1): its data block, an internal cell

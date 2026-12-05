@@ -204,6 +204,7 @@ fn run(source: &str, stride: u32) -> String {
     let mut agent = Agent::new(AgentOptions {
         heap_limit: 16 << 20,
         shared_memory: true,
+        ..AgentOptions::default()
     });
     agent.set_stress_every(stride);
     let calls = Rc::new(Cell::new(0u32));

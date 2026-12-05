@@ -130,6 +130,10 @@ pub(crate) struct Intrinsics {
     pub weak_ref_prototype: Value,
     pub registry: Value,
     pub registry_prototype: Value,
+    /// The web platform's `DOMException` (J5.2b), on the global object
+    /// only when the agent is a browser's.
+    pub dom_exception: Value,
+    pub dom_exception_prototype: Value,
     pub map_iterator_prototype: Value,
     pub set_iterator_prototype: Value,
     pub array_buffer: Value,
@@ -214,6 +218,8 @@ impl Intrinsics {
         weak_ref_prototype: Value::UNDEFINED,
         registry: Value::UNDEFINED,
         registry_prototype: Value::UNDEFINED,
+        dom_exception: Value::UNDEFINED,
+        dom_exception_prototype: Value::UNDEFINED,
         map_iterator_prototype: Value::UNDEFINED,
         set_iterator_prototype: Value::UNDEFINED,
         array_buffer: Value::UNDEFINED,
@@ -308,6 +314,8 @@ impl Intrinsics {
             self.weak_ref_prototype,
             self.registry,
             self.registry_prototype,
+            self.dom_exception,
+            self.dom_exception_prototype,
             self.map_iterator_prototype,
             self.set_iterator_prototype,
             self.array_buffer,
@@ -385,6 +393,8 @@ pub(crate) const CTORS: &[Entry] = &[
         1,
         super::collection::construct_registry,
     ),
+    // Last, so that no other constructor's id moves (J5.2b).
+    ctor("DOMException", 0, super::dom_exception::construct),
     ctor("ArrayBuffer", 1, super::typed::construct_array_buffer),
     ctor("TypedArray", 0, super::typed::construct_abstract),
     ctor("Uint8Array", 3, super::typed::construct_uint8),
@@ -523,6 +533,7 @@ impl Agent {
             "WeakSet" => i.weak_set,
             "WeakRef" => i.weak_ref,
             "FinalizationRegistry" => i.registry,
+            "DOMException" => i.dom_exception,
             "parseInt" => i.parse_int,
             "parseFloat" => i.parse_float,
             "globalThis" => r.global,
@@ -677,6 +688,15 @@ impl Agent {
                 self.heap.set_prototype_of(o, error_ctor);
             }
         }
+        // DOMException (J5.2b): its prototype inherits from Error's, its
+        // constructor from Function.prototype.
+        let ep = self.realm().error_proto(ErrorType::Error);
+        let dp = self.alloc_object(ObjectCell::new(ep, ObjectKind::Ordinary))?;
+        self.vm.temps.push(dp);
+        let dc = self.make_ctor("DOMException", dp);
+        self.vm.temps.pop();
+        let dc = dc?;
+        self.set_intrinsics(|i| (i.dom_exception, i.dom_exception_prototype) = (dc, dp));
         for (name, length) in [("parseInt", 2), ("parseFloat", 1)] {
             let id = id_of(table::CTORS, name).unwrap_or(0);
             let f = self.native_function(id, length, name)?;
@@ -955,6 +975,13 @@ impl Agent {
         self.install_table(i.weak_set_prototype, table::WEAK_SET_PROTO, i.weak_set, &[])?;
         self.install_table(i.weak_ref_prototype, table::WEAK_REF_PROTO, i.weak_ref, &[])?;
         self.install_table(i.registry_prototype, table::REGISTRY_PROTO, i.registry, &[])?;
+        self.install_table(i.dom_exception, table::DOM_EXCEPTION, Value::UNDEFINED, &[])?;
+        self.install_table(
+            i.dom_exception_prototype,
+            table::DOM_EXCEPTION_PROTO,
+            i.dom_exception,
+            &[],
+        )?;
         self.install_table(
             i.map_iterator_prototype,
             table::MAP_ITERATOR_PROTO,
@@ -1088,6 +1115,9 @@ impl Agent {
         self.install_table(g, table::GLOBAL, Value::UNDEFINED, &[])?;
         if self.shared_memory {
             self.install_table(g, table::SHARED_GLOBAL, Value::UNDEFINED, &[])?;
+        }
+        if self.web_platform.is_some() {
+            self.install_table(g, table::WEB_GLOBAL, Value::UNDEFINED, &[])?;
         }
         let key = self.name_key(Name::Str("eval"));
         let eval = match g.as_object().map(|o| self.heap.get(o, key)) {

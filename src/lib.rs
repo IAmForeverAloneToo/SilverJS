@@ -96,6 +96,8 @@ mod stack_tests;
 mod typed_tests;
 #[cfg(test)]
 mod using_tests;
+#[cfg(test)]
+mod web_tests;
 
 pub use embed::{
     ErrorKind, HostFn, ImportHook, ImportId, ImportMetaHook, ImportRequest, JsResult,

@@ -46,6 +46,8 @@ fuzz_target!(|data: &[u8]| {
     let source = String::from_utf8_lossy(data);
     let mut agent = Agent::new(AgentOptions {
         heap_limit: HEAP_LIMIT,
+        // A browser's globals too (J5.2b): DOMException, atob, btoa.
+        web_platform: Some("Window"),
         ..AgentOptions::default()
     });
     let calls = Rc::new(Cell::new(0u32));
