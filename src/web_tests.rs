@@ -137,3 +137,121 @@ fn an_agent_not_a_browsers_has_ecmascripts_globals_alone() {
         "undefined,undefined,undefined,false"
     );
 }
+
+/// What `run_classic` gave, as text.
+fn classic(agent: &mut Agent, source: &str) -> String {
+    agent.scope(
+        |scope| match scope.run_classic(source, "https://example.com/page.html") {
+            crate::embed::Classic::Value(v) => {
+                format!("value {}", scope.to_text(v).unwrap_or_default())
+            }
+            crate::embed::Classic::Threw(e) => {
+                format!("threw {}", scope.to_text(e).unwrap_or_default())
+            }
+            crate::embed::Classic::Unparsed {
+                error,
+                line,
+                column,
+            } => {
+                let key = scope.key("stack");
+                let stack = scope
+                    .get_property(error, key)
+                    .and_then(|s| scope.to_text(s))
+                    .unwrap_or_default();
+                format!(
+                    "unparsed {} at {line}:{column}, stack {stack:?}",
+                    scope.to_text(error).unwrap_or_default()
+                )
+            }
+            crate::embed::Classic::Terminated => "terminated".into(),
+        },
+    )
+}
+
+#[test]
+fn a_script_that_does_not_parse_says_where_as_the_reference_browser_does() {
+    // The J5.2c probe's three scripts, Chrome's places in the document
+    // made places in each source (the first two scripts start on the line
+    // after their tag, the second one 8 columns into its line).
+    let mut agent = web();
+    assert_eq!(
+        classic(&mut agent, "\nvar a = 1;\n  var b = };\n"),
+        "unparsed SyntaxError: Unexpected token '}' at 3:11, stack \"SyntaxError: Unexpected token '}'\""
+    );
+    assert_eq!(
+        classic(&mut agent, "var x = 'caf\u{e9}'; var y = ;"),
+        "unparsed SyntaxError: Unexpected token ';' at 1:25, stack \"SyntaxError: Unexpected token ';'\""
+    );
+    assert_eq!(
+        classic(
+            &mut agent,
+            "\n// two lines down, in a template\nvar t = `a\nb` + ;\n"
+        ),
+        "unparsed SyntaxError: Unexpected token ';' at 4:6, stack \"SyntaxError: Unexpected token ';'\""
+    );
+}
+
+#[test]
+fn a_classic_script_leaves_its_jobs_to_the_caller() {
+    let mut agent = web();
+    assert_eq!(
+        classic(
+            &mut agent,
+            "globalThis.log = []; Promise.resolve().then(() => log.push('job')); log.push('script'); log.join()"
+        ),
+        "value script"
+    );
+    // The job still waits: the log read through the API, no script run.
+    let pending = |agent: &mut Agent| {
+        agent.scope(|scope| {
+            let global = scope.global_object().unwrap_or_else(|_| panic!("global"));
+            let key = scope.key("log");
+            let log = scope
+                .get_property(global, key)
+                .unwrap_or_else(|_| panic!("log"));
+            let key = scope.key("length");
+            let n = scope
+                .get_property(log, key)
+                .unwrap_or_else(|_| panic!("length"));
+            scope.as_number(n)
+        })
+    };
+    assert_eq!(pending(&mut agent), Some(1.0));
+    agent.scope(|scope| assert!(scope.run_jobs().is_ok()));
+    assert_eq!(pending(&mut agent), Some(2.0));
+    assert_eq!(classic(&mut agent, "log.join()"), "value script,job");
+    // A throw, and a run from inside a native.
+    assert_eq!(
+        classic(&mut agent, "null.x"),
+        "threw TypeError: Cannot read properties of null (reading 'x')"
+    );
+    agent.scope(|scope| {
+        let Ok(global) = scope.global_object() else {
+            panic!("no global object");
+        };
+        let f = scope
+            .native_function("evaluate", 1, |scope, _, args| {
+                let src = args
+                    .first()
+                    .map(|&a| scope.to_text(a))
+                    .transpose()?
+                    .unwrap_or_default();
+                match scope.run_classic(&src, "https://example.com/handler.js") {
+                    crate::embed::Classic::Value(v) => Ok(v),
+                    crate::embed::Classic::Threw(e)
+                    | crate::embed::Classic::Unparsed { error: e, .. } => Err(Thrown::Value(e)),
+                    crate::embed::Classic::Terminated => Err(Thrown::Terminated),
+                }
+            })
+            .unwrap_or_else(|_| panic!("native_function"));
+        let key = scope.key("evaluate");
+        assert!(scope.define_property(global, key, crate::agent::PropertyDescriptor::data(f)));
+    });
+    assert_eq!(
+        classic(
+            &mut agent,
+            "[evaluate('6 * 7'), (function () { try { evaluate('}'); } catch (e) { return e.name; } })()].join()"
+        ),
+        "value 42,SyntaxError"
+    );
+}

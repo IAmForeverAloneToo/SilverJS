@@ -100,7 +100,7 @@ mod using_tests;
 mod web_tests;
 
 pub use embed::{
-    ErrorKind, HostFn, ImportHook, ImportId, ImportMetaHook, ImportRequest, JsResult,
+    Classic, ErrorKind, HostFn, ImportHook, ImportId, ImportMetaHook, ImportRequest, JsResult,
     ModuleRequest, PromiseState, RealmId, Thrown,
 };
 pub use heap::HeapStats;

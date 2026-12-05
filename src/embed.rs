@@ -20,6 +20,52 @@ pub enum Thrown<'s> {
     Terminated,
 }
 
+/// How a classic script [`Scope::run_classic`] ran ended.
+#[derive(Clone, Copy)]
+pub enum Classic<'s> {
+    /// It completed: its completion value.
+    Value(Local<'s>),
+    /// It threw this value, which nothing caught.
+    Threw(Local<'s>),
+    /// It did not parse: the `SyntaxError` (its stack its heading alone,
+    /// as the reference browser's), and where the error is in the source,
+    /// its line and its column in UTF-16 units, each from 1.
+    Unparsed {
+        error: Local<'s>,
+        line: u32,
+        column: u32,
+    },
+    /// The interrupt hook stopped it.
+    Terminated,
+}
+
+/// The line and column (from 1; the column in UTF-16 units) of byte
+/// `at` of `source`, its line terminators ECMAScript's.
+fn place_of(source: &str, at: usize) -> (u32, u32) {
+    let (mut line, mut column) = (1u32, 1u32);
+    let mut chars = source.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if i >= at {
+            break;
+        }
+        match c {
+            '\r' => {
+                if chars.peek().is_some_and(|&(_, n)| n == '\n') {
+                    chars.next();
+                }
+                line += 1;
+                column = 1;
+            }
+            '\n' | '\u{2028}' | '\u{2029}' => {
+                line += 1;
+                column = 1;
+            }
+            c => column += c.len_utf16() as u32,
+        }
+    }
+    (line, column)
+}
+
 /// What an operation that may run script gives back.
 pub type JsResult<'s, T> = Result<T, Thrown<'s>>;
 
@@ -297,6 +343,60 @@ impl<'a> Scope<'a> {
         let r = self.agent_mut().new_dom_exception(name, message);
         let v = self.lift(r)?;
         Ok(self.local_of(v))
+    }
+
+    /// Runs `source` as a classic script named `url` (its stack frames'
+    /// and its errors' URL), from Rust or from inside a native, and
+    /// leaves the jobs it queues to the caller ([`Scope::run_jobs`]): a
+    /// browser's script runs, then the microtask checkpoint follows. A
+    /// source that does not parse comes back as its `SyntaxError` and
+    /// where in the source the error is (J5.2c).
+    pub fn run_classic(&mut self, source: &str, url: &str) -> Classic<'a> {
+        if let Err(t) = self.realm_ready() {
+            return match t {
+                Thrown::Value(e) => Classic::Threw(e),
+                Thrown::Terminated => Classic::Terminated,
+            };
+        }
+        let unit = match crate::compiler::compile(source, crate::parser::Goal::Script) {
+            Ok(unit) => unit,
+            Err(e) => {
+                let (message, start) = match e {
+                    crate::compiler::CompileError::Syntax(s) => (s.message, s.start),
+                    other @ crate::compiler::CompileError::Unsupported { start, .. } => {
+                        (other.to_string(), start)
+                    }
+                };
+                let (line, column) = place_of(source, start as usize);
+                let agent = self.agent_mut();
+                let _ = agent.throw_error(ErrorType::SyntaxError, message);
+                let e = std::mem::replace(&mut agent.vm.exception, Value::UNDEFINED);
+                let error = self.local_of(e);
+                return Classic::Unparsed {
+                    error,
+                    line,
+                    column,
+                };
+            }
+        };
+        let agent = self.agent_mut();
+        if agent.vm.reentry >= crate::interp::MAX_REENTRY {
+            let _ = agent.throw_error(
+                ErrorType::RangeError,
+                crate::interp::messages::STACK_OVERFLOW,
+            );
+            let e = std::mem::replace(&mut agent.vm.exception, Value::UNDEFINED);
+            return Classic::Threw(self.local_of(e));
+        }
+        agent.vm.reentry += 1;
+        let done = agent.run_compiled(unit, crate::interp::Origin::Script(url.into()));
+        agent.vm.reentry -= 1;
+        agent.vm.exception = Value::UNDEFINED;
+        match done {
+            crate::interp::Completion::Normal(v) => Classic::Value(self.local_of(v)),
+            crate::interp::Completion::Threw(e) => Classic::Threw(self.local_of(e)),
+            crate::interp::Completion::Terminated => Classic::Terminated,
+        }
     }
 
     /// ToNumber (ECMA-262 section 7.1.4): an object's `valueOf` or
