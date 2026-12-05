@@ -23,8 +23,13 @@ include!("silverjs_date_table.rs");
 /// The text a run takes at most.
 const MAX_CHARS: usize = 300;
 
-/// The longest a run may take.
-const LIMIT: Duration = Duration::from_secs(2);
+/// The longest a run may take. Under gc-stress, which collects at every
+/// allocation, time says nothing about parsing: no limit there.
+const LIMIT: Duration = if cfg!(feature = "gc-stress") {
+    Duration::MAX
+} else {
+    Duration::from_secs(2)
+};
 
 /// A fixed zone: UTC+05:30.
 struct Fixed;

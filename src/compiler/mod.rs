@@ -241,6 +241,9 @@ pub struct ModuleInfo {
     /// Its function declarations, made when it is linked: (slot,
     /// function).
     pub functions: Vec<(u32, u32)>,
+    /// Whether its own code awaits: it then runs as an async function's
+    /// body ([[HasTLA]]).
+    pub has_tla: bool,
 }
 
 /// Parses and compiles `source` within [`DEFAULT_STACK_BUDGET`] of the

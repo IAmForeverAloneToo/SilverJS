@@ -26,6 +26,12 @@ num-traits = "0.2"
 # means what JavaScript means: a test-only oracle as well.
 regex = "1"
 
+[features]
+# Every target with a collection at each allocation (`cargo fuzz run -a
+# --features gc-stress`): the lead's hour that checks no unit is dropped
+# while referred to ("stale unit id" never fires).
+gc-stress = ["silverjs/gc-stress"]
+
 [[bin]]
 name = "silverjs_parse"
 path = "fuzz_targets/silverjs_parse.rs"
@@ -43,6 +49,13 @@ bench = false
 [[bin]]
 name = "silverjs_gc"
 path = "fuzz_targets/silverjs_gc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "silverjs_modules"
+path = "fuzz_targets/silverjs_modules.rs"
 test = false
 doc = false
 bench = false

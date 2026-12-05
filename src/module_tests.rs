@@ -424,3 +424,150 @@ namespace keys tdz: ReferenceError: Cannot access 'later' before initialization"
         )
     );
 }
+
+#[test]
+fn a_module_that_awaits_holds_its_importers_until_it_is_done() {
+    assert_eq!(
+        run(
+            &[
+                (
+                    "main",
+                    "import 'a'; import { check } from 'sib'; globalThis.out = [x, check].join();"
+                ),
+                ("a", "globalThis.x = 1; await 0; globalThis.x = 2;"),
+                ("sib", "export const check = globalThis.x;"),
+            ],
+            "main"
+        ),
+        "2,1"
+    );
+}
+
+/// The model of module evaluation the fuzz target `silverjs_modules`
+/// checks the engine against (fuzz/fuzz_targets/module_model.rs).
+#[path = "../fuzz/fuzz_targets/module_model.rs"]
+#[allow(dead_code, clippy::indexing_slicing)]
+mod model;
+
+/// A graph of the model's run by the engine, modules named `./m<i>.js`:
+/// its log, and how each evaluation's promise ended.
+fn engine(g: &[model::Module]) -> (Vec<String>, Vec<String>) {
+    let mut agent = Agent::new(AgentOptions::default());
+    agent.scope(|scope| {
+        let _ = scope.run_script("globalThis.log = [];");
+        let mut mods = Vec::new();
+        for i in 0..g.len() {
+            match scope.compile_module(&model::source(g, i), &format!("./m{i}.js")) {
+                Ok(m) => mods.push(m),
+                Err(_) => return (vec!["did not compile".to_owned()], Vec::new()),
+            }
+        }
+        let mut ends = Vec::new();
+        for &m in &mods {
+            let linked = scope.link_module(m, |_, _, request| {
+                let j: usize = request
+                    .specifier
+                    .trim_start_matches("./m")
+                    .trim_end_matches(".js")
+                    .parse()
+                    .unwrap_or(0);
+                Ok(mods[j])
+            });
+            if linked.is_err() {
+                ends.push("did not link".to_owned());
+                continue;
+            }
+            let end = match scope.evaluate_module(m) {
+                Ok(p) => match scope.promise_state(p) {
+                    Some((PromiseState::Fulfilled, _)) => "fulfilled".to_owned(),
+                    Some((PromiseState::Rejected, e)) => {
+                        format!("rejected {}", scope.to_text(e).unwrap_or_default())
+                    }
+                    _ => "pending".to_owned(),
+                },
+                Err(_) => "threw".to_owned(),
+            };
+            ends.push(end);
+        }
+        let log = match scope.run_script("log.join()") {
+            Ok(Outcome::Value(v)) => scope.to_text(v).unwrap_or_default(),
+            _ => String::new(),
+        };
+        let log = log
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        (log, ends)
+    })
+}
+
+/// Module graphs with cycles, awaits and throws (J4.7b, the lead's): the
+/// engine runs each as the specification's algorithm, modelled apart,
+/// does: the same log, the same ends. Bytes from a fixed generator, as
+/// the fuzz target's would be.
+#[test]
+fn module_graphs_with_awaits_and_cycles_run_as_the_model_does() {
+    let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+    let count = if cfg!(feature = "gc-stress") {
+        60
+    } else {
+        2_000
+    };
+    for _ in 0..count {
+        let mut bytes = [0u8; 13];
+        for b in &mut bytes {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            *b = (seed >> 24) as u8;
+        }
+        let g = model::graph(&bytes);
+        assert_eq!(engine(&g), model::run(&g), "graph {g:?}");
+    }
+}
+
+/// A cycle one of whose modules awaits (J4.7b): the cycle finishes as a
+/// whole before its importer runs, and a module outside it that only
+/// waits on it runs then, synchronously.
+#[test]
+fn a_cycle_that_awaits_finishes_before_its_importers() {
+    assert_eq!(
+        run(
+            &[
+                (
+                    "main",
+                    "import 'a'; import 'c'; log.push('main'); globalThis.out = log.join();"
+                ),
+                ("a", "import 'b'; log.push('a');"),
+                (
+                    "b",
+                    "import 'a'; globalThis.log = ['b0']; await 0; log.push('b1');"
+                ),
+                ("c", "import 'b'; log.push('c');"),
+            ],
+            "main"
+        ),
+        "b0,b1,a,c,main"
+    );
+}
+
+/// A throw after an await inside a cycle rejects the cycle and every
+/// module waiting on it, none of which runs.
+#[test]
+fn a_throw_in_a_cycle_that_awaits_rejects_every_importer() {
+    assert_eq!(
+        run(
+            &[
+                ("main", "import 'a'; globalThis.out = 'main ran';"),
+                ("a", "import 'b'; globalThis.out = 'a ran';"),
+                (
+                    "b",
+                    "import 'a'; await 0; throw new SyntaxError('b failed');"
+                ),
+            ],
+            "main"
+        ),
+        "rejected: SyntaxError: b failed"
+    );
+}

@@ -30,6 +30,9 @@ pub(crate) enum Status {
     Linking,
     Linked,
     Evaluating,
+    /// Run, or running, as its promises settle (it awaits, or waits for
+    /// one that does).
+    EvaluatingAsync,
     Evaluated,
 }
 
@@ -52,6 +55,18 @@ pub(crate) struct ModuleRecord {
     pub error: Value,
     pub dfs_index: u32,
     pub dfs_ancestor: u32,
+    /// Whether its own code awaits ([[HasTLA]]).
+    pub has_tla: bool,
+    /// When it began to wait, while it does ([[AsyncEvaluation]]).
+    pub async_order: Option<u64>,
+    /// The modules it waits for still ([[PendingAsyncDependencies]]).
+    pub pending_async: u32,
+    /// The modules waiting for it ([[AsyncParentModules]]).
+    pub async_parents: Vec<Value>,
+    /// The root of its strongly connected part, once evaluated.
+    pub cycle_root: Value,
+    /// The promise of an evaluation begun at it ([[TopLevelCapability]]).
+    pub capability: Value,
 }
 
 impl ModuleRecord {
@@ -60,6 +75,9 @@ impl ModuleRecord {
         out.push(self.namespace);
         out.push(self.error);
         out.extend_from_slice(&self.loaded);
+        out.push(self.cycle_root);
+        out.push(self.capability);
+        out.extend_from_slice(&self.async_parents);
         for (_, t) in &self.exports {
             match t {
                 Target::Binding(env, _) => out.push(*env),
@@ -134,6 +152,7 @@ impl Agent {
         };
         let requests = unit.module.as_ref().map_or(0, |m| m.requests.len());
         let scope = unit.module.as_ref().map_or(0, |m| m.scope);
+        let has_tla = unit.module.as_ref().is_some_and(|m| m.has_tla);
         let id = self.install(unit, Origin::Script(url.into()))?;
         let made = self
             .new_env(id, scope as usize, Value::UNDEFINED)
@@ -149,6 +168,12 @@ impl Agent {
                     error: Value::UNINITIALIZED,
                     dfs_index: 0,
                     dfs_ancestor: 0,
+                    has_tla,
+                    async_order: None,
+                    pending_async: 0,
+                    async_parents: Vec::new(),
+                    cycle_root: Value::UNDEFINED,
+                    capability: Value::UNDEFINED,
                 })));
                 self.vm.temps.pop();
                 m
@@ -479,33 +504,53 @@ impl Agent {
         Ok(ns)
     }
 
-    /// Evaluate() without top-level await (section 16.2.1.5.3): `m` and
-    /// the modules it reaches run in dependency order, each once; an
-    /// error is each one's in its strongly connected part, thrown again
-    /// by a later evaluation. Its promise, settled.
+    /// Evaluate() (section 16.2.1.5.3): `m` and the modules it reaches
+    /// run in dependency order, each once, those that await (or wait for
+    /// one that does) as their promises settle. Its promise: the cycle
+    /// root's top-level capability, settled when the whole graph is.
     pub(crate) fn evaluate_module(&mut self, m: Value) -> Res<Value> {
+        let Some(rec) = self.module(m) else {
+            return Err(self.throw_error(ErrorType::TypeError, "Not a module"));
+        };
+        let mut m = m;
+        if matches!(rec.status, Status::EvaluatingAsync | Status::Evaluated)
+            && self.is_module(rec.cycle_root)
+        {
+            m = rec.cycle_root;
+        }
+        if let Some(r) = self.module(m)
+            && !r.capability.is_undefined()
+        {
+            return Ok(r.capability);
+        }
         let promise = self.new_promise()?;
-        self.vm.temps.push(promise);
+        if let Some(r) = self.module_mut(m) {
+            r.capability = promise;
+        }
         let mut stack = Vec::new();
-        let r = self.inner_evaluate(m, &mut stack, 0, 0);
-        let settled = match r {
-            Ok(_) => self.resolve_promise(promise, Value::UNDEFINED),
+        match self.inner_evaluate(m, &mut stack, 0, 0) {
+            Ok(_) => {
+                let sync = self.module(m).is_some_and(|r| r.async_order.is_none());
+                if sync {
+                    self.resolve_promise(promise, Value::UNDEFINED)?;
+                }
+            }
             Err(Abrupt::Throw) => {
                 let e = self.vm.exception;
                 for s in stack {
-                    if let Some(rec) = self.module_mut(s) {
-                        rec.status = Status::Evaluated;
-                        rec.error = e;
+                    if let Some(r) = self.module_mut(s) {
+                        r.status = Status::Evaluated;
+                        r.error = e;
                     }
                 }
-                self.reject_promise(promise, e)
+                self.reject_promise(promise, e)?;
             }
-            Err(Abrupt::Terminate) => Err(Abrupt::Terminate),
-        };
-        self.vm.temps.pop();
-        settled.map(|()| promise)
+            Err(Abrupt::Terminate) => return Err(Abrupt::Terminate),
+        }
+        Ok(promise)
     }
 
+    /// InnerModuleEvaluation (section 16.2.1.5.3.1).
     fn inner_evaluate(
         &mut self,
         m: Value,
@@ -520,7 +565,7 @@ impl Agent {
             return Err(self.throw_error(ErrorType::TypeError, "Not a module"));
         };
         match rec.status {
-            Status::Evaluated => {
+            Status::EvaluatingAsync | Status::Evaluated => {
                 if rec.error == Value::UNINITIALIZED {
                     return Ok(index);
                 }
@@ -536,28 +581,69 @@ impl Agent {
         rec.status = Status::Evaluating;
         rec.dfs_index = index;
         rec.dfs_ancestor = index;
+        rec.pending_async = 0;
         let loaded = rec.loaded.clone();
         let mut index = index + 1;
         stack.push(m);
         for required in loaded {
             index = self.inner_evaluate(required, stack, index, depth + 1)?;
-            if let Some(r) = self.module(required)
-                && r.status == Status::Evaluating
-            {
+            let Some(r) = self.module(required) else {
+                continue;
+            };
+            let mut required = required;
+            if r.status == Status::Evaluating {
                 let a = r.dfs_ancestor;
                 if let Some(rec) = self.module_mut(m) {
                     rec.dfs_ancestor = rec.dfs_ancestor.min(a);
                 }
+            } else {
+                required = r.cycle_root;
+                if let Some(root) = self.module(required)
+                    && root.error != Value::UNINITIALIZED
+                {
+                    self.vm.exception = root.error;
+                    return Err(Abrupt::Throw);
+                }
+            }
+            if self
+                .module(required)
+                .is_some_and(|r| r.async_order.is_some())
+            {
+                if let Some(rec) = self.module_mut(m) {
+                    rec.pending_async += 1;
+                }
+                if let Some(r) = self.module_mut(required) {
+                    r.async_parents.push(m);
+                }
             }
         }
-        self.run_module_body(m)?;
+        let (pending, has_tla) = self
+            .module(m)
+            .map_or((0, false), |r| (r.pending_async, r.has_tla));
+        if pending > 0 || has_tla {
+            self.vm.module_async_count += 1;
+            let order = self.vm.module_async_count;
+            if let Some(rec) = self.module_mut(m) {
+                rec.async_order = Some(order);
+            }
+            if pending == 0 {
+                self.execute_async_module(m)?;
+            }
+        } else {
+            self.run_module_body(m)?;
+        }
         let (i, a) = self
             .module(m)
             .map_or((0, 0), |r| (r.dfs_index, r.dfs_ancestor));
         if i == a {
             while let Some(done) = stack.pop() {
                 if let Some(r) = self.module_mut(done) {
-                    r.status = Status::Evaluated;
+                    r.status = if r.async_order.is_some() {
+                        Status::EvaluatingAsync
+                    } else {
+                        Status::Evaluated
+                    };
+                    r.cycle_root = m;
                 }
                 if done == m {
                     break;
@@ -567,10 +653,145 @@ impl Agent {
         Ok(index)
     }
 
-    /// A module's code run: strict, `this` undefined, in its environment.
-    fn run_module_body(&mut self, m: Value) -> Res<()> {
-        let Some((unit, env)) = self.module(m).map(|r| (r.unit, r.env)) else {
+    /// ExecuteAsyncModule (section 16.2.1.5.3.2): its body run as an
+    /// async function's, its promise's settling the module's (the record
+    /// is the reaction's handler: [`Agent::module_settled`]).
+    fn execute_async_module(&mut self, m: Value) -> Res<()> {
+        let p = self.run_module_body(m)?;
+        if self.promise_state(p).is_some() {
+            self.perform_then(p, m, m, None);
+        }
+        Ok(())
+    }
+
+    /// A module's promise settled: AsyncModuleExecutionFulfilled or
+    /// AsyncModuleExecutionRejected (sections 16.2.1.5.3.4 and 5). Cold
+    /// and never inlined: inlined into the job queue's runner, it had the
+    /// closures bench 13% slower (an A/B, J4.7b).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn module_settled(&mut self, m: Value, value: Value, rejected: bool) -> Res<()> {
+        if rejected {
+            self.module_rejected(m, value)
+        } else {
+            self.module_fulfilled(m)
+        }
+    }
+
+    fn module_fulfilled(&mut self, m: Value) -> Res<()> {
+        let Some(rec) = self.module_mut(m) else {
             return Ok(());
+        };
+        if rec.status == Status::Evaluated {
+            return Ok(());
+        }
+        rec.async_order = None;
+        rec.status = Status::Evaluated;
+        let capability = rec.capability;
+        if !capability.is_undefined() {
+            self.resolve_promise(capability, Value::UNDEFINED)?;
+        }
+        let mut list = Vec::new();
+        self.gather_ancestors(m, &mut list);
+        // In the order they began to wait.
+        list.sort_by_key(|&a| {
+            self.module(a)
+                .and_then(|r| r.async_order)
+                .unwrap_or(u64::MAX)
+        });
+        for a in list {
+            let Some(r) = self.module(a) else {
+                continue;
+            };
+            if r.status == Status::Evaluated {
+                continue;
+            }
+            if r.has_tla {
+                self.execute_async_module(a)?;
+                continue;
+            }
+            match self.run_module_body(a) {
+                Ok(_) => {
+                    let capability = self.module_mut(a).map_or(Value::UNDEFINED, |r| {
+                        r.status = Status::Evaluated;
+                        r.async_order = None;
+                        r.capability
+                    });
+                    if !capability.is_undefined() {
+                        self.resolve_promise(capability, Value::UNDEFINED)?;
+                    }
+                }
+                Err(Abrupt::Throw) => {
+                    let e = self.vm.exception;
+                    self.vm.exception = Value::UNDEFINED;
+                    self.module_rejected(a, e)?;
+                }
+                Err(Abrupt::Terminate) => return Err(Abrupt::Terminate),
+            }
+        }
+        Ok(())
+    }
+
+    /// GatherAvailableAncestors (section 16.2.1.5.3.3): the modules
+    /// waiting on `m` that wait on nothing else now.
+    fn gather_ancestors(&mut self, m: Value, list: &mut Vec<Value>) {
+        let parents = self
+            .module(m)
+            .map(|r| r.async_parents.clone())
+            .unwrap_or_default();
+        for p in parents {
+            if list.contains(&p) {
+                continue;
+            }
+            let root = self.module(p).map_or(Value::UNDEFINED, |r| r.cycle_root);
+            if self
+                .module(root)
+                .is_some_and(|r| r.error != Value::UNINITIALIZED)
+            {
+                continue;
+            }
+            let (now, has_tla) = match self.module_mut(p) {
+                Some(r) => {
+                    r.pending_async = r.pending_async.saturating_sub(1);
+                    (r.pending_async, r.has_tla)
+                }
+                None => continue,
+            };
+            if now == 0 {
+                list.push(p);
+                if !has_tla {
+                    self.gather_ancestors(p, list);
+                }
+            }
+        }
+    }
+
+    fn module_rejected(&mut self, m: Value, error: Value) -> Res<()> {
+        let Some(rec) = self.module_mut(m) else {
+            return Ok(());
+        };
+        if rec.status == Status::Evaluated {
+            return Ok(());
+        }
+        rec.error = error;
+        rec.status = Status::Evaluated;
+        rec.async_order = None;
+        let parents = rec.async_parents.clone();
+        let capability = rec.capability;
+        for p in parents {
+            self.module_rejected(p, error)?;
+        }
+        if !capability.is_undefined() {
+            self.reject_promise(capability, error)?;
+        }
+        Ok(())
+    }
+
+    /// A module's code run: strict, `this` undefined, in its environment.
+    /// What it completes with: a module that awaits gives its promise.
+    fn run_module_body(&mut self, m: Value) -> Res<Value> {
+        let Some((unit, env)) = self.module(m).map(|r| (r.unit, r.env)) else {
+            return Ok(Value::UNDEFINED);
         };
         let code = self.unit_code(unit).ok_or(Abrupt::Throw)?;
         let regs = code.functions.first().map_or(0, |f| f.register_count);
@@ -596,7 +817,7 @@ impl Agent {
             caller_realm: self.vm.current,
             generator: Value::UNDEFINED,
         });
-        self.run_frames().map(|_| ())
+        self.run_frames()
     }
 
     /// What a slot holds, read through it if it is an import's reference.

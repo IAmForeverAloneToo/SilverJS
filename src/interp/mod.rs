@@ -164,6 +164,8 @@ pub(crate) struct Vm {
     /// The most units held at once ([`units::MAX_UNITS`]; lower in a
     /// test).
     pub unit_cap: usize,
+    /// Modules that began to wait so far ([[AsyncEvaluation]]'s order).
+    pub module_async_count: u64,
     pub stack: Vec<Value>,
     pub frames: Vec<Frame>,
     pub acc: Value,
@@ -233,6 +235,7 @@ impl Default for Vm {
             }),
             installs: 0,
             unit_cap: units::MAX_UNITS,
+            module_async_count: 0,
             stack: Vec::new(),
             frames: Vec::new(),
             acc: Value::UNDEFINED,

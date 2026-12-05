@@ -226,6 +226,9 @@ pub(crate) struct ModuleShape {
     pub indirect: Vec<(ModuleString, u32, Option<ModuleString>)>,
     /// `export * from`: its requests.
     pub stars: Vec<u32>,
+    /// Whether its own code awaits (`await`, `for await`, `await using`
+    /// outside any function): [[HasTLA]].
+    pub has_tla: bool,
 }
 
 /// Where a name resolves, from a scope.
@@ -651,7 +654,19 @@ impl<'a> Walker<'a> {
         scope.names.insert(name.into(), i);
     }
 
+    /// An `await` of the current function: a module's own, [[HasTLA]].
+    fn note_await(&mut self) {
+        if self.a.scope(self.cur()).func == 0
+            && let Some(m) = self.a.module.as_mut()
+        {
+            m.has_tla = true;
+        }
+    }
+
     fn var_decl(&mut self, decl: &VarDecl, end: u32) {
+        if decl.kind == VarKind::AwaitUsing {
+            self.note_await();
+        }
         let kind = match decl.kind {
             VarKind::Var => BindingKind::Var,
             VarKind::Let => BindingKind::Let,
@@ -984,6 +999,9 @@ impl<'a> Walker<'a> {
             | Stmt::ForOf {
                 left, right, body, ..
             } => {
+                if let Stmt::ForOf { is_await: true, .. } = &node.kind {
+                    self.note_await();
+                }
                 if let ForHead::Var(decl) = left
                     && decl.kind != VarKind::Var
                 {
@@ -1216,8 +1234,11 @@ impl<'a> Walker<'a> {
             Expr::Unary { arg: e, .. }
             | Expr::Update { target: e, .. }
             | Expr::Paren(e)
-            | Expr::OptionalChain(e)
-            | Expr::Await(e) => self.work.push(Item::Expr(*e)),
+            | Expr::OptionalChain(e) => self.work.push(Item::Expr(*e)),
+            Expr::Await(e) => {
+                self.note_await();
+                self.work.push(Item::Expr(*e));
+            }
             Expr::Binary { left, right, .. } | Expr::Logical { left, right, .. } => {
                 self.work.push(Item::Expr(*right));
                 self.work.push(Item::Expr(*left));

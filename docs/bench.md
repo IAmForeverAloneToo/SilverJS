@@ -147,4 +147,5 @@ before the next step goes on.
 | J4.6e | +8% | +11% | prop_poly +7% |
 | J4.6f | +11% | +12% | string_branch +6% |
 | J4.7a | +7% | +8% | calls +7%, prop_poly +7% |
+| J4.7b | +3% | +4% | calls +4% (closures had climbed to +14%: the job runner's module path inlined; made cold, +1%) |
 

@@ -158,6 +158,7 @@ fn module_info(a: &Analysis, shared: &mut Shared) -> Option<crate::compiler::Mod
         requests: shape.requests.clone(),
         star_exports: shape.stars.clone(),
         indirect_exports: shape.indirect.clone(),
+        has_tla: shape.has_tla,
         ..Default::default()
     };
     for (request, name, local) in &shape.imports {
@@ -685,6 +686,11 @@ impl<'s, 'a> Gen<'s, 'a> {
         let top = self.scope;
         if self.a.scope(top).kind == ScopeKind::Eval {
             self.eval_prologue(top)?;
+        }
+        // A module that awaits runs as an async function's body: its
+        // promise settles when it completes.
+        if self.a.module.as_ref().is_some_and(|m| m.has_tla) {
+            self.op(Op::AsyncStart);
         }
         match self.using_in(&program.body) {
             Some(is_async) => self.disposing(is_async, |g| g.stmts(&program.body))?,
