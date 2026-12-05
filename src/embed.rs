@@ -823,3 +823,83 @@ impl Agent {
 pub(crate) fn is_host(id: u32) -> bool {
     id >= HOST_BASE
 }
+
+/// The agent's stack as it stands, read and not changed (J5.2f): what a
+/// browser asks for HTML's active script and its sampler of whose script
+/// burns time. Level 0 is the innermost frame; a native's activation is
+/// a level as a function's is.
+#[derive(Clone, Copy)]
+pub struct Stack<'a> {
+    pub(crate) frames: &'a [crate::interp::Frame],
+    pub(crate) natives: &'a [crate::interp::NativeFrame],
+    pub(crate) units: &'a [crate::interp::Installed],
+}
+
+impl<'a> Stack<'a> {
+    /// How many levels the stack has.
+    pub fn depth(&self) -> usize {
+        self.frames.len() + self.natives.len()
+    }
+
+    /// The URL of the script or module whose code runs `level` levels
+    /// down, an eval's or a `Function`'s code its maker's (as
+    /// GetActiveScriptOrModule finds it): `None` for a native's level,
+    /// for code a string compiled with no script making it, and past the
+    /// stack's end. A script given no URL has the empty one. No script
+    /// runs and nothing is made.
+    pub fn script_at(&self, level: usize) -> Option<&'a str> {
+        let (mut ni, mut fi) = (self.natives.len(), self.frames.len());
+        let mut left = level;
+        loop {
+            let native = ni
+                .checked_sub(1)
+                .and_then(|i| self.natives.get(i))
+                .is_some_and(|n| n.below as usize >= fi);
+            if native {
+                ni -= 1;
+            } else {
+                fi = fi.checked_sub(1)?;
+            }
+            if left == 0 {
+                if native {
+                    return None;
+                }
+                let unit = self.frames.get(fi)?.unit;
+                return self.url_of(unit);
+            }
+            left -= 1;
+        }
+    }
+
+    /// The URL of unit `u`'s script, followed from an eval's to its
+    /// maker's.
+    fn url_of(&self, mut u: u32) -> Option<&'a str> {
+        for _ in 0..=MAX_MAKERS {
+            match &crate::interp::installed(self.units, u)?.origin {
+                crate::interp::Origin::Script(url) => return Some(url),
+                crate::interp::Origin::Eval {
+                    caller: Some((c, _, _)),
+                    ..
+                } => u = *c,
+                crate::interp::Origin::Eval { caller: None, .. } => return None,
+            }
+        }
+        None
+    }
+}
+
+/// How far an eval's makers are followed.
+const MAX_MAKERS: usize = 2_000;
+
+impl Scope<'_> {
+    /// The agent's stack as it stands, to read (a native asking for the
+    /// active script).
+    pub fn stack(&self) -> Stack<'_> {
+        let vm = &self.agent_ref().vm;
+        Stack {
+            frames: &vm.frames,
+            natives: &vm.natives,
+            units: &vm.unit_slots,
+        }
+    }
+}

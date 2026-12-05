@@ -357,3 +357,119 @@ fn named<'s>(scope: &mut crate::agent::Scope<'s>, name: &str) -> crate::agent::L
         .get_property(global, key)
         .unwrap_or_else(|_| panic!("{name}"))
 }
+
+/// `source` run as the classic script at `url`, its value as text.
+fn classic_at(agent: &mut Agent, source: &str, url: &str) -> String {
+    agent.scope(|scope| match scope.run_classic(source, url) {
+        crate::embed::Classic::Value(v) => scope.to_text(v).unwrap_or_default(),
+        crate::embed::Classic::Threw(e) => {
+            format!("threw {}", scope.to_text(e).unwrap_or_default())
+        }
+        crate::embed::Classic::Unparsed { .. } => "unparsed".into(),
+        crate::embed::Classic::Terminated => "terminated".into(),
+    })
+}
+
+#[test]
+fn a_native_reads_the_script_running_at_each_level_of_the_stack() {
+    let mut agent = web();
+    agent.scope(|scope| {
+        // Each level's script from 0 up, `-` for a native's, then the
+        // active script (HTML's: the first script's level).
+        let levels = scope
+            .native_function("levels", 0, |scope, _, _| {
+                let stack = scope.stack();
+                let mut out: Vec<String> = (0..stack.depth())
+                    .map(|l| stack.script_at(l).unwrap_or("-").to_owned())
+                    .collect();
+                assert_eq!(stack.script_at(stack.depth()), None);
+                let active = (0..stack.depth()).find_map(|l| stack.script_at(l));
+                out.push(format!("active {}", active.unwrap_or("none")));
+                let text = out.join(" ");
+                scope
+                    .string(&text)
+                    .map_err(|_| crate::embed::Thrown::Terminated)
+            })
+            .unwrap_or_else(|_| panic!("native"));
+        let global = scope.global_object().unwrap_or_else(|_| panic!("global"));
+        let key = scope.key("levels");
+        assert!(scope.define_property(global, key, crate::agent::PropertyDescriptor::data(levels)));
+    });
+    let (a, b) = ("https://a.test/a.js", "https://b.test/b.js");
+    assert_eq!(
+        classic_at(&mut agent, "levels()", a),
+        format!("- {a} active {a}")
+    );
+    // A function's code is its script's, whoever calls it.
+    classic_at(&mut agent, "function f() { return levels(); }", a);
+    assert_eq!(
+        classic_at(&mut agent, "f()", b),
+        format!("- {a} {b} active {a}")
+    );
+    // Through a built-in: a level of its own.
+    assert_eq!(
+        classic_at(&mut agent, "[0].map(levels)[0]", b),
+        format!("- - {b} active {b}")
+    );
+    // A built-in below a script's function: still a level of its own.
+    assert_eq!(
+        classic_at(
+            &mut agent,
+            "[0].map(function () { return levels(); })[0]",
+            a
+        ),
+        format!("- {a} - {a} active {a}")
+    );
+    // An eval's code and a `Function`'s are their maker's.
+    assert_eq!(
+        classic_at(&mut agent, "eval('levels()')", b),
+        format!("- {b} {b} active {b}")
+    );
+    classic_at(
+        &mut agent,
+        "globalThis.g = new Function('return levels()')",
+        a,
+    );
+    assert_eq!(
+        classic_at(&mut agent, "g()", b),
+        format!("- {a} {b} active {a}")
+    );
+    // A script given no URL.
+    assert_eq!(classic_at(&mut agent, "levels()", ""), "-  active ");
+}
+
+#[test]
+fn the_interrupt_hook_reads_whose_script_runs() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let mut agent = web();
+    let seen: Rc<RefCell<Vec<String>>> = Rc::default();
+    let s = Rc::clone(&seen);
+    agent.set_interrupt_reading_stack(Some(Box::new(move |stack| {
+        let mut seen = s.borrow_mut();
+        let found: Vec<&str> = (0..stack.depth())
+            .filter_map(|l| stack.script_at(l))
+            .collect();
+        let found = found.join(" ");
+        if seen.last() != Some(&found) {
+            seen.push(found);
+        }
+        false
+    })));
+    let (a, b) = ("https://a.test/a.js", "https://b.test/b.js");
+    classic_at(
+        &mut agent,
+        "function spin() { for (var i = 0; i < 30000; i++); }",
+        a,
+    );
+    classic_at(&mut agent, "spin(); for (var i = 0; i < 30000; i++);", b);
+    // A regexp's long match asks too.
+    classic_at(&mut agent, "/(a+)+b/.test('a'.repeat(22))", a);
+    assert_eq!(
+        *seen.borrow(),
+        [format!("{a} {b}"), b.to_owned(), a.to_owned()]
+    );
+    // The plain hook stops a run as before.
+    agent.set_interrupt(Some(Box::new(|| true)));
+    assert_eq!(classic_at(&mut agent, "for (;;);", a), "terminated");
+}

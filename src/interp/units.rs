@@ -56,15 +56,20 @@ fn stale(id: u32) {
     }
 }
 
+/// Unit `id` among the installed units `slots`, if it is still there.
+pub(crate) fn installed(slots: &[super::Installed], id: u32) -> Option<&super::Installed> {
+    let u = slots.get(index_of(id))?;
+    if u.generation != generation_of(id) {
+        stale(id);
+        return None;
+    }
+    Some(u)
+}
+
 impl super::Vm {
     /// The unit `id` names, if it is still installed.
     pub(crate) fn unit(&self, id: u32) -> Option<&Installed> {
-        let u = self.unit_slots.get(index_of(id))?;
-        if u.generation != generation_of(id) {
-            stale(id);
-            return None;
-        }
-        Some(u)
+        installed(&self.unit_slots, id)
     }
 
     /// The same, to change.

@@ -101,9 +101,10 @@ mod web_tests;
 
 pub use embed::{
     Classic, ErrorKind, HostFn, ImportHook, ImportId, ImportMetaHook, ImportRequest, JsResult,
-    ModuleRequest, PromiseState, RealmId, RejectionHook, RejectionOperation, Thrown,
+    ModuleRequest, PromiseState, RealmId, RejectionHook, RejectionOperation, Stack, Thrown,
 };
 pub use heap::HeapStats;
+pub use interp::Interrupt;
 pub use string::{Atom, PropertyKey};
 pub use unicode_tables::UNICODE_VERSION;
 

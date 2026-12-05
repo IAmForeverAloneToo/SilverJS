@@ -63,7 +63,12 @@ impl Agent {
     pub(crate) fn with_fuel<R>(&mut self, f: impl FnOnce(&mut Fuel<'_>) -> R) -> R {
         let mut hook = self.vm.interrupt.take();
         let r = {
-            let mut poll = || hook.as_mut().is_some_and(|h| h());
+            let stack = crate::embed::Stack {
+                frames: &self.vm.frames,
+                natives: &self.vm.natives,
+                units: &self.vm.unit_slots,
+            };
+            let mut poll = || hook.as_mut().is_some_and(|h| h(&stack));
             f(&mut Fuel::new(&mut poll))
         };
         self.vm.interrupt = hook;

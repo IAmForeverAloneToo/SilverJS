@@ -380,12 +380,17 @@ impl Agent {
         let result = {
             let steps = &mut self.vm.steps;
             let interrupt = &mut self.vm.interrupt;
+            let stack = crate::embed::Stack {
+                frames: &self.vm.frames,
+                natives: &self.vm.natives,
+                units: &self.vm.unit_slots,
+            };
             let mut tick = || {
                 *steps -= 1;
                 if *steps == 0 {
                     *steps = crate::interp::STEPS_PER_CHECK;
                     if let Some(hook) = interrupt.as_mut() {
-                        return hook();
+                        return hook(&stack);
                     }
                 }
                 false

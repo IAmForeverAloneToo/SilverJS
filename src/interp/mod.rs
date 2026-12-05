@@ -37,6 +37,7 @@ use std::rc::Rc;
 
 pub(crate) use messages::ErrorType;
 pub(crate) use realm::Realm;
+pub(crate) use units::installed;
 
 use crate::agent::Agent;
 use crate::compiler::{CompiledUnit, Constant, FunctionKind, GlobalDecl, Op};
@@ -99,6 +100,9 @@ pub(crate) enum Origin {
         function: bool,
     },
 }
+
+/// An interrupt hook: given the stack to read, whether to stop the run.
+pub type Interrupt = Box<dyn for<'s> FnMut(&crate::embed::Stack<'s>) -> bool>;
 
 /// A native's activation, kept beside the frames for the stack: it sits
 /// above the first `below` frames.
@@ -175,7 +179,8 @@ pub(crate) struct Vm {
     /// The running execution context's realm.
     pub current: RealmIndex,
     pub steps: u32,
-    pub interrupt: Option<Box<dyn FnMut() -> bool>>,
+    /// The embedder's interrupt hook, given the stack to read.
+    pub interrupt: Option<Interrupt>,
     /// The compiled regexps, each source and flags once (boxed: inline,
     /// its 72 bytes moved the fields after it, and an A/B had the
     /// closures bench about 12% slower).
@@ -271,6 +276,19 @@ impl Default for Vm {
 }
 
 impl Vm {
+    /// Asks the interrupt hook, if one is set, the stack given it to
+    /// read: whether to stop the run.
+    pub(crate) fn ask_interrupt(&mut self) -> bool {
+        let Some(hook) = self.interrupt.as_mut() else {
+            return false;
+        };
+        hook(&crate::embed::Stack {
+            frames: &self.frames,
+            natives: &self.natives,
+            units: &self.unit_slots,
+        })
+    }
+
     /// Every value the interpreter holds.
     pub(crate) fn roots(&self) -> Vec<Value> {
         let mut out = Vec::with_capacity(self.stack.len() + self.frames.len() * 5 + 64);
@@ -389,6 +407,13 @@ impl Agent {
     /// Sets the hook asked every [`STEPS_PER_CHECK`] steps of a run: its
     /// `true` terminates the run (no `catch` or `finally` runs).
     pub fn set_interrupt(&mut self, hook: Option<Box<dyn FnMut() -> bool>>) {
+        self.vm.interrupt = hook.map(|mut h| -> Interrupt { Box::new(move |_| h()) });
+    }
+
+    /// Sets the interrupt hook as [`Agent::set_interrupt`] does, the hook
+    /// given the stack as it stands to read (a sampler's: whose script
+    /// runs).
+    pub fn set_interrupt_reading_stack(&mut self, hook: Option<Interrupt>) {
         self.vm.interrupt = hook;
     }
 
@@ -1048,12 +1073,18 @@ impl Agent {
     pub(crate) fn tick(&mut self) -> Res<()> {
         self.vm.steps -= 1;
         if self.vm.steps == 0 {
-            self.vm.steps = STEPS_PER_CHECK;
-            if let Some(hook) = self.vm.interrupt.as_mut()
-                && hook()
-            {
-                return Err(Abrupt::Terminate);
-            }
+            return self.interrupt_check();
+        }
+        Ok(())
+    }
+
+    /// The interrupt hook asked, the steps counted afresh.
+    #[cold]
+    #[inline(never)]
+    fn interrupt_check(&mut self) -> Res<()> {
+        self.vm.steps = STEPS_PER_CHECK;
+        if self.vm.ask_interrupt() {
+            return Err(Abrupt::Terminate);
         }
         Ok(())
     }
