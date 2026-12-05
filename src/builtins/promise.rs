@@ -363,9 +363,10 @@ impl Agent {
         cap: Option<Capability>,
     ) {
         let keep = |agent: &Agent, f: Value| {
-            // A module record too: a module that awaits, its promise's
-            // reactions settling it.
-            if agent.is_callable(f) || agent.is_async_driver(f) || agent.is_module(f) {
+            // A module's too: a module that awaits, its promise's
+            // reactions settling it; a dynamic import, its load's and
+            // evaluation's.
+            if agent.is_callable(f) || agent.is_async_driver(f) || agent.is_module_reaction(f) {
                 f
             } else {
                 Value::UNDEFINED
@@ -572,8 +573,9 @@ impl Agent {
                 if self.is_async_driver(handler) {
                     return self.resume_async(handler, argument, rejected);
                 }
-                // A module that awaits: its promise settled.
-                if self.is_module(handler) {
+                // A module that awaits: its promise settled; a dynamic
+                // import: its load or evaluation settled.
+                if self.is_module_reaction(handler) {
                     return self.module_settled(handler, argument, rejected);
                 }
                 if handler.is_undefined() {

@@ -216,6 +216,10 @@ pub(crate) struct Vm {
     pub(crate) jobs: crate::builtins::promise::Jobs,
     /// `Atomics.waitAsync`'s waiters, first come first.
     pub(crate) waiters: Vec<crate::builtins::atomics::Waiter>,
+    /// The modules' host side: every module record by its unit, the
+    /// dynamic imports waiting on the embedder, its hooks (boxed, last:
+    /// a field before the hot ones moves them).
+    pub(crate) module_host: Box<modules::ModuleHost>,
 }
 
 impl Default for Vm {
@@ -261,6 +265,7 @@ impl Default for Vm {
             hosts: Vec::new(),
             jobs: crate::builtins::promise::Jobs::new(),
             waiters: Vec::new(),
+            module_host: Box::default(),
         }
     }
 }
@@ -292,6 +297,7 @@ impl Vm {
         out.extend(self.registry.values());
         out.extend_from_slice(&self.joining);
         out.extend_from_slice(&self.kept_alive);
+        self.module_host.trace(&mut out);
         out.push(self.stack_symbol);
         for n in &self.natives {
             out.extend([n.callee, n.this]);
@@ -2240,6 +2246,14 @@ impl Agent {
                     Op::GetTemplateObject => {
                         let k = r.u();
                         self.vm.acc = tri!(self.template_object(u, fi, k), start);
+                    }
+                    Op::ImportCall => {
+                        let (s, o) = (r.u(), r.u());
+                        let (s, o) = (self.reg(base, s), self.reg(base, o));
+                        self.vm.acc = tri!(self.import_call(u, s, o), start);
+                    }
+                    Op::ImportMeta => {
+                        self.vm.acc = tri!(self.import_meta(u), start);
                     }
                     Op::AsyncYield => {
                         let m = r.u();

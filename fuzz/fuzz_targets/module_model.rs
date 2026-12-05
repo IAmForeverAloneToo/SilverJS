@@ -383,11 +383,11 @@ impl<'a> Model<'a> {
         self.r[module].error = Some(e.clone());
         self.r[module].status = Status::Evaluated;
         self.r[module].async_order = None;
+        if let Some(c) = self.r[module].capability {
+            self.settle(c, P::Rejected(e.clone()));
+        }
         for m in self.r[module].parents.clone() {
             self.rejected(m, e.clone());
-        }
-        if let Some(c) = self.r[module].capability {
-            self.settle(c, P::Rejected(e));
         }
     }
 }

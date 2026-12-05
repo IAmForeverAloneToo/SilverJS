@@ -95,7 +95,10 @@ mod typed_tests;
 #[cfg(test)]
 mod using_tests;
 
-pub use embed::{ErrorKind, HostFn, JsResult, ModuleRequest, PromiseState, RealmId, Thrown};
+pub use embed::{
+    ErrorKind, HostFn, ImportHook, ImportId, ImportMetaHook, ImportRequest, JsResult,
+    ModuleRequest, PromiseState, RealmId, Thrown,
+};
 pub use heap::HeapStats;
 pub use string::{Atom, PropertyKey};
 pub use unicode_tables::UNICODE_VERSION;

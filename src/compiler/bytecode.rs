@@ -232,6 +232,8 @@ ops! {
     DelegateStep(R, R, R, R) "yield*'s call (iterator, next, how, outcome): the inner iterator's method for how called with acc, as Call calls; r4 = 3, the result to come in acc, or 2 and acc the value to return.",
     DelegateCheck(R, R) "yield*'s check (how, outcome): unless r2 is decided, acc the inner result: r2 = 0 to yield it, 1 and acc the yield*'s value, 2 and acc the value to return.",
     RequireObjectCoercible(U, U) "Throws a TypeError if acc is null or undefined (an object pattern's value; u1 its first property's name, or empty; u2: 1 names the value itself, not its source).",
+    ImportCall(R, R) "acc = import()'s promise: the specifier in r1, the options in r2 (undefined if none); the embedder's hook given the request.",
+    ImportMeta() "acc = the running module's import.meta object: made at the first ask, the embedder's hook filling it.",
 }
 
 impl Op {

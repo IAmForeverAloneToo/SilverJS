@@ -58,6 +58,100 @@ pub struct RealmId(u32);
 pub type HostFn =
     dyn for<'s> Fn(&mut Scope<'s>, Local<'s>, &[Local<'s>]) -> JsResult<'s, Local<'s>>;
 
+/// A dynamic import's id, by which the embedder finishes it
+/// ([`Scope::finish_import`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ImportId(u64);
+
+/// A dynamic import the embedder is asked to load (`import()`'s
+/// HostLoadImportedModule): what asked, and what it asked for.
+pub struct ImportRequest<'s> {
+    pub id: ImportId,
+    /// The module whose code called `import()`; `None` for a script's.
+    pub referrer: Option<Local<'s>>,
+    /// The URL of the script or module whose code called it (empty for
+    /// none).
+    pub referrer_url: String,
+    pub request: ModuleRequest,
+}
+
+/// The embedder's loader for `import()`: given each request, it fetches
+/// what it names (now or later) and finishes it with
+/// [`Scope::finish_import`]; what it throws rejects the import.
+pub type ImportHook = dyn for<'s> Fn(&mut Scope<'s>, ImportRequest<'s>) -> JsResult<'s, ()>;
+
+/// The embedder's filler of `import.meta`: given the module and its new
+/// object (no prototype, no properties), it adds what the host gives
+/// (a browser's `url` and `resolve`).
+pub type ImportMetaHook = dyn for<'s> Fn(&mut Scope<'s>, Local<'s>, Local<'s>) -> JsResult<'s, ()>;
+
+/// Calls the embedder's import hook with request `id`.
+pub(crate) fn call_import_hook(
+    agent: &mut Agent,
+    hook: &Rc<ImportHook>,
+    id: u64,
+    referrer: Value,
+    referrer_url: String,
+    request: ModuleRequest,
+) -> Res<()> {
+    let hook = Rc::clone(hook);
+    let base = agent.handles_len();
+    let result = {
+        let mut scope = Scope::over(agent);
+        let referrer = (!referrer.is_undefined()).then(|| scope.local_of(referrer));
+        let r = hook(
+            &mut scope,
+            ImportRequest {
+                id: ImportId(id),
+                referrer,
+                referrer_url,
+                request,
+            },
+        );
+        match r {
+            Ok(()) => Ok(()),
+            Err(Thrown::Value(e)) => Err((scope.value_of(e), Abrupt::Throw)),
+            Err(Thrown::Terminated) => Err((Value::UNDEFINED, Abrupt::Terminate)),
+        }
+    };
+    agent.truncate_handles(base);
+    lower(agent, result)
+}
+
+/// Calls the embedder's `import.meta` hook for module `m`'s new object.
+pub(crate) fn call_meta_hook(
+    agent: &mut Agent,
+    hook: &Rc<ImportMetaHook>,
+    m: Value,
+    meta: Value,
+) -> Res<()> {
+    let hook = Rc::clone(hook);
+    let base = agent.handles_len();
+    let result = {
+        let mut scope = Scope::over(agent);
+        let (m, meta) = (scope.local_of(m), scope.local_of(meta));
+        match hook(&mut scope, m, meta) {
+            Ok(()) => Ok(()),
+            Err(Thrown::Value(e)) => Err((scope.value_of(e), Abrupt::Throw)),
+            Err(Thrown::Terminated) => Err((Value::UNDEFINED, Abrupt::Terminate)),
+        }
+    };
+    agent.truncate_handles(base);
+    lower(agent, result)
+}
+
+/// A hook's outcome as the engine's: a thrown value made the exception.
+fn lower(agent: &mut Agent, result: Result<(), (Value, Abrupt)>) -> Res<()> {
+    match result {
+        Ok(()) => Ok(()),
+        Err((e, Abrupt::Throw)) => {
+            agent.vm.exception = e;
+            Err(Abrupt::Throw)
+        }
+        Err((_, a)) => Err(a),
+    }
+}
+
 /// The embedder's natives, which the agent keeps: a native's id past
 /// [`HOST_BASE`] names one.
 pub(crate) struct Host {
@@ -347,6 +441,77 @@ impl<'a> Scope<'a> {
             crate::interp::Completion::Threw(e) => Err(Thrown::Value(self.local_of(e))),
             crate::interp::Completion::Terminated => Err(Thrown::Terminated),
         }
+    }
+
+    /// Sets the loader `import()` asks (see [`ImportHook`]); without one,
+    /// every `import()` is rejected with a TypeError.
+    pub fn set_import_hook<F>(&mut self, hook: F)
+    where
+        F: for<'s> Fn(&mut Scope<'s>, ImportRequest<'s>) -> JsResult<'s, ()> + 'static,
+    {
+        self.agent_mut().vm.module_host.import_hook = Some(Rc::new(hook));
+    }
+
+    /// Sets the filler of `import.meta` objects (see [`ImportMetaHook`]);
+    /// without one, each is empty.
+    pub fn set_import_meta_hook<F>(&mut self, hook: F)
+    where
+        F: for<'s> Fn(&mut Scope<'s>, Local<'s>, Local<'s>) -> JsResult<'s, ()> + 'static,
+    {
+        self.agent_mut().vm.module_host.meta_hook = Some(Rc::new(hook));
+    }
+
+    /// Finishes dynamic import `id` with the module it loaded (linked, or
+    /// with every request given: [`Scope::link_module`] fills them) or
+    /// with what to reject it with. The module is linked and evaluated in
+    /// a job, and the import's promise fulfilled with its namespace; run
+    /// the jobs ([`Scope::run_jobs`]) for that to happen. An import
+    /// finished already is left as it is.
+    pub fn finish_import(
+        &mut self,
+        id: ImportId,
+        result: Result<Local<'_>, Local<'_>>,
+    ) -> JsResult<'a, ()> {
+        let result = match result {
+            Ok(m) => Ok(self.value_of(m)),
+            Err(e) => Err(self.value_of(e)),
+        };
+        let r = self.agent_mut().finish_import(id.0, result);
+        self.lift(r)
+    }
+
+    /// Runs the jobs queued (promise reactions, finished imports' steps)
+    /// until none is left.
+    pub fn run_jobs(&mut self) -> JsResult<'a, ()> {
+        let agent = self.agent_mut();
+        let completion = agent.after_script(crate::interp::Completion::Normal(Value::UNDEFINED));
+        match completion {
+            crate::interp::Completion::Terminated => Err(Thrown::Terminated),
+            _ => Ok(()),
+        }
+    }
+
+    /// A synthetic module named `url` whose one export, `default`, is
+    /// `value` (a host's text module: its text as a string); linked and
+    /// evaluated as it is made.
+    pub fn default_export_module(
+        &mut self,
+        value: Local<'_>,
+        url: &str,
+    ) -> JsResult<'a, Local<'a>> {
+        let v = self.value_of(value);
+        let r = self.agent_mut().default_export_module(v, url);
+        let m = self.lift(r)?;
+        Ok(self.local_of(m))
+    }
+
+    /// A JSON module named `url`: `source` parsed as `JSON.parse` would,
+    /// its value the module's default export; a SyntaxError as
+    /// `JSON.parse` would throw.
+    pub fn json_module(&mut self, source: &str, url: &str) -> JsResult<'a, Local<'a>> {
+        let r = self.agent_mut().json_module(source, url);
+        let m = self.lift(r)?;
+        Ok(self.local_of(m))
     }
 
     /// A module's namespace object.

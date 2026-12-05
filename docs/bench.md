@@ -148,4 +148,19 @@ before the next step goes on.
 | J4.6f | +11% | +12% | string_branch +6% |
 | J4.7a | +7% | +8% | calls +7%, prop_poly +7% |
 | J4.7b | +3% | +4% | calls +4% (closures had climbed to +14%: the job runner's module path inlined; made cold, +1%) |
+| J4.7c | +9% | +9% | calls +9%; the three 4 to 6 points over J4.7b (perf item below) |
 
+### Perf item (J4.7c, for the cleanup step after modules)
+
+J4.7c left `prop_mono`, `array_push_index` and `calls` 4 to 6 points
+over J4.7b (paired against J4.7b's own build bba5ba2: about +5%, +4%
+and +2%), though none of them runs a module, an `import()` or
+`import.meta`. Two causes are ruled out by A/B (five interleaved
+rounds each, all built from the same path): the two new instructions'
+arms in the interpreter's loop (folded into an existing arm: no
+change), and the `Vm` growing by a pointer (the module host put inside
+an existing box, `Vm` the size of J4.7b's: no change). Suspected: code
+layout or inlining moved by the new code outside the loop (the module
+host's functions, the job runner's wider module check), as with J4.7b's
+closures rise. The lead time-boxed the chase (2026-12-05): it is fixed
+in the cleanup step, not in J4.7c.

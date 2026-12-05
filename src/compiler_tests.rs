@@ -330,15 +330,10 @@ fn wide_operands_are_used_past_a_byte() {
 
 #[test]
 fn what_is_not_compiled_yet_is_refused() {
-    // A module compiles (J4.7a); `import.meta` waits for J4.7c.
+    // A module compiles (J4.7a), `import.meta` and `import()` too
+    // (J4.7c).
     assert!(compile("export {}", Goal::Module).is_ok());
-    assert!(matches!(
-        compile("import.meta", Goal::Module),
-        Err(CompileError::Unsupported {
-            feature: "modules",
-            ..
-        })
-    ));
+    assert!(compile("import.meta; import('x', { with: {} })", Goal::Module).is_ok());
     // And a parse error is a parse error.
     assert!(matches!(
         compile("var 1", Goal::Script),

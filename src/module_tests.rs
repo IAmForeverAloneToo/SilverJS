@@ -571,3 +571,379 @@ fn a_throw_in_a_cycle_that_awaits_rejects_every_importer() {
         "rejected: SyntaxError: b failed"
     );
 }
+
+// J4.7c: `import()` through the embedder's hook, `import.meta` filled by
+// its hook, JSON and text modules.
+
+/// Runs `main` (a module, or a script when `script`) of `sources`, as a
+/// host would: static requests given as each module links, each
+/// `import()` queued by the hook and finished after the jobs run (a JSON
+/// or text module for `type: 'json'` or `'text'`), `import.meta.url` the
+/// module's name. What the global `out` holds after, or how it ended.
+fn run_dynamic(sources: &[(&str, &str)], main: &str, script: bool) -> String {
+    use crate::embed::{ImportId, ModuleRequest};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let mut agent = Agent::new(AgentOptions::default());
+    agent.scope(|scope| {
+        let text = |scope: &mut Scope<'_>, e: Local<'_>| scope.to_text(e).unwrap_or_default();
+        let queue: Rc<RefCell<Vec<(ImportId, ModuleRequest)>>> = Rc::default();
+        let q = Rc::clone(&queue);
+        scope.set_import_hook(move |_, r| {
+            q.borrow_mut().push((r.id, r.request));
+            Ok(())
+        });
+        scope.set_import_meta_hook(|scope, m, meta| {
+            let url = scope.module_url(m);
+            let url = scope.string(&url).map_err(|_| Thrown::Terminated)?;
+            let key = scope.key("url");
+            scope.set_property(meta, key, url)
+        });
+        let mut made: Vec<(String, Local<'_>)> = Vec::new();
+        // The module a request names, made the first time (not linked).
+        fn fetch<'s>(
+            scope: &mut Scope<'s>,
+            made: &mut Vec<(String, Local<'s>)>,
+            find: &dyn Fn(&str) -> Option<&'static str>,
+            request: &ModuleRequest,
+        ) -> Result<Local<'s>, Thrown<'s>> {
+            if let Some((_, m)) = made.iter().find(|(n, _)| *n == request.specifier) {
+                return Ok(*m);
+            }
+            let Some(src) = find(&request.specifier) else {
+                let e = scope.new_error(crate::embed::ErrorKind::TypeError, "not found")?;
+                return Err(Thrown::Value(e));
+            };
+            let kind = request
+                .attributes
+                .iter()
+                .find(|(k, _)| k == "type")
+                .map(|(_, v)| v.as_str());
+            let m = match kind {
+                Some("json") => scope.json_module(src, &request.specifier)?,
+                Some("text") => {
+                    let s = scope.string(src).map_err(|_| Thrown::Terminated)?;
+                    scope.default_export_module(s, &request.specifier)?
+                }
+                _ => scope.compile_module(src, &request.specifier)?,
+            };
+            made.push((request.specifier.clone(), m));
+            Ok(m)
+        }
+        // The same, linked: what it reaches fetched as it links.
+        fn load<'s>(
+            scope: &mut Scope<'s>,
+            made: &mut Vec<(String, Local<'s>)>,
+            find: &dyn Fn(&str) -> Option<&'static str>,
+            request: &ModuleRequest,
+        ) -> Result<Local<'s>, Thrown<'s>> {
+            let m = fetch(scope, made, find, request)?;
+            scope.link_module(m, |scope, _, r| fetch(scope, made, find, r))?;
+            Ok(m)
+        }
+        let leaked: &'static [(&'static str, &'static str)] = Box::leak(
+            sources
+                .iter()
+                .map(|(n, s)| {
+                    let n: &'static str = Box::leak(n.to_string().into_boxed_str());
+                    let s: &'static str = Box::leak(s.to_string().into_boxed_str());
+                    (n, s)
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
+        let find = move |name: &str| leaked.iter().find(|(n, _)| *n == name).map(|(_, s)| *s);
+        let Some(src) = find(main) else {
+            return "no main".into();
+        };
+        if script {
+            match scope.run_script(src) {
+                Ok(Outcome::Threw(e)) => return format!("threw {}", text(scope, e)),
+                Ok(_) => {}
+                Err(_) => return "did not compile".into(),
+            }
+        } else {
+            let request = ModuleRequest {
+                specifier: main.into(),
+                attributes: Vec::new(),
+            };
+            let m = match load(scope, &mut made, &find, &request) {
+                Ok(m) => m,
+                Err(Thrown::Value(e)) => return format!("did not load: {}", text(scope, e)),
+                Err(Thrown::Terminated) => return "terminated".into(),
+            };
+            if let Err(e) = scope.evaluate_module(m) {
+                return match e {
+                    Thrown::Value(e) => format!("threw {}", text(scope, e)),
+                    Thrown::Terminated => "terminated".into(),
+                };
+            }
+        }
+        loop {
+            let pending = std::mem::take(&mut *queue.borrow_mut());
+            if pending.is_empty() {
+                break;
+            }
+            // A collection while the imports wait: the engine keeps
+            // their promises.
+            scope.collect();
+            for (id, request) in pending {
+                let r = match load(scope, &mut made, &find, &request) {
+                    Ok(m) => Ok(m),
+                    Err(Thrown::Value(e)) => Err(e),
+                    Err(Thrown::Terminated) => return "terminated".into(),
+                };
+                if scope.finish_import(id, r).is_err() {
+                    return "finish failed".into();
+                }
+            }
+            if scope.run_jobs().is_err() {
+                return "terminated".into();
+            }
+        }
+        match scope.run_script("typeof out === 'undefined' ? 'no out' : String(out)") {
+            Ok(Outcome::Value(v)) => text(scope, v),
+            Ok(Outcome::Threw(e)) => format!("threw {}", text(scope, e)),
+            _ => "?".into(),
+        }
+    })
+}
+
+#[test]
+fn import_gives_the_namespace_a_static_import_gives() {
+    let lib = "export var a = 1; export function inc() { a++; }";
+    assert_eq!(
+        run_dynamic(
+            &[
+                (
+                    "main",
+                    "import * as s from 'lib'; import('lib').then(ns => { ns.inc(); globalThis.out = [ns === s, s.a, Object.keys(ns)].join(); });"
+                ),
+                ("lib", lib),
+            ],
+            "main",
+            false
+        ),
+        "true,2,a,inc"
+    );
+    assert_eq!(
+        run_dynamic(
+            &[
+                (
+                    "main",
+                    "import({ toString() { return 'lib'; } }).then(ns => { out = ns.a; });"
+                ),
+                ("lib", lib)
+            ],
+            "main",
+            true
+        ),
+        "1"
+    );
+}
+
+#[test]
+fn an_imported_module_runs_in_a_later_job_and_once() {
+    assert_eq!(
+        run_dynamic(
+            &[
+                (
+                    "main",
+                    "globalThis.log = []; const p = import('lib'); log.push('sync'); const q = import('lib'); const [a, b] = await Promise.all([p, q]); globalThis.out = [log, a === b, p === q].join();"
+                ),
+                ("lib", "log.push('lib');"),
+            ],
+            "main",
+            false
+        ),
+        "sync,lib,true,false"
+    );
+}
+
+#[test]
+fn import_options_are_checked_before_the_embedder_is_asked() {
+    let cases = [
+        (
+            "1",
+            "TypeError: The second argument to import() must be an object",
+        ),
+        (
+            "null",
+            "TypeError: The second argument to import() must be an object",
+        ),
+        (
+            "{ with: 1 }",
+            "TypeError: The 'with' option must be an object",
+        ),
+        (
+            "{ with: { type: 1 } }",
+            "TypeError: Import attribute value must be a string",
+        ),
+        (
+            "{ with: { foo: 'bar' } }",
+            "TypeError: Invalid attribute key \"foo\".",
+        ),
+        (
+            "{ get with() { throw new RangeError('w'); } }",
+            "RangeError: w",
+        ),
+    ];
+    for (options, want) in cases {
+        let main = format!(
+            "globalThis.asked = 0; import('lib', {options}).then(() => {{ out = 'fulfilled'; }}, e => {{ out = String(e); }});"
+        );
+        assert_eq!(
+            run_dynamic(
+                &[("main", &main), ("lib", "globalThis.asked = 1;")],
+                "main",
+                true
+            ),
+            want,
+            "{options}"
+        );
+    }
+    assert_eq!(
+        run_dynamic(
+            &[(
+                "main",
+                "import({ toString() { throw new SyntaxError('s'); } }).catch(e => { out = String(e); });"
+            )],
+            "main",
+            true
+        ),
+        "SyntaxError: s"
+    );
+    assert_eq!(
+        run_dynamic(
+            &[
+                (
+                    "main",
+                    "import('lib', { with: undefined }).then(ns => { out = ns.x; });"
+                ),
+                ("lib", "export var x = 'x';")
+            ],
+            "main",
+            true
+        ),
+        "x"
+    );
+}
+
+#[test]
+fn a_module_that_throws_rejects_every_import_of_it() {
+    assert_eq!(
+        run_dynamic(
+            &[
+                (
+                    "main",
+                    "globalThis.runs = 0; const e1 = await import('bad').catch(e => e); const e2 = await import('bad').catch(e => e); globalThis.out = [e1 === e2, String(e1), runs].join();"
+                ),
+                ("bad", "runs++; throw new RangeError('boom');"),
+            ],
+            "main",
+            false
+        ),
+        "true,RangeError: boom,1"
+    );
+    assert_eq!(
+        run_dynamic(
+            &[(
+                "main",
+                "import('missing').catch(e => { out = String(e); });"
+            )],
+            "main",
+            true
+        ),
+        "TypeError: not found"
+    );
+}
+
+#[test]
+fn json_and_text_modules_export_their_value_as_default() {
+    assert_eq!(
+        run_dynamic(
+            &[
+                (
+                    "main",
+                    "import d from 'data' with { type: 'json' }; const ns = await import('data', { with: { type: 'json' } }); const t = await import('t', { with: { type: 'text' } }); globalThis.out = [JSON.stringify(d), ns.default === d, Object.keys(ns), typeof t.default, t.default].join(' ');"
+                ),
+                ("data", "{\"x\": [1, 2], \"__proto__\": null}"),
+                ("t", "plain text"),
+            ],
+            "main",
+            false
+        ),
+        "{\"x\":[1,2],\"__proto__\":null} true default string plain text"
+    );
+    assert_eq!(
+        run_dynamic(
+            &[
+                (
+                    "main",
+                    "import('bad', { with: { type: 'json' } }).catch(e => { out = e.name; });"
+                ),
+                ("bad", "{x: 1}")
+            ],
+            "main",
+            true
+        ),
+        "SyntaxError"
+    );
+}
+
+#[test]
+fn import_meta_is_one_object_per_module_with_no_prototype() {
+    assert_eq!(
+        run_dynamic(
+            &[
+                (
+                    "main",
+                    "import { meta } from 'lib'; globalThis.out = [Object.getPrototypeOf(import.meta) === null, import.meta === import.meta, import.meta.url, meta.url, meta === import.meta, Reflect.ownKeys(import.meta)].join();"
+                ),
+                ("lib", "export const meta = import.meta;"),
+            ],
+            "main",
+            false
+        ),
+        "true,true,main,lib,false,url"
+    );
+}
+
+#[test]
+fn import_without_a_hook_is_rejected() {
+    let mut agent = Agent::new(AgentOptions::default());
+    let out = agent.scope(|scope| {
+        let _ = scope.run_script("import('x').catch(e => { globalThis.out = String(e); });");
+        match scope.run_script("out") {
+            Ok(Outcome::Value(v)) => scope.to_text(v).unwrap_or_default(),
+            _ => String::new(),
+        }
+    });
+    assert_eq!(
+        out,
+        "TypeError: Cannot import a module: the embedder loads none"
+    );
+}
+
+#[test]
+fn a_hook_may_finish_at_once_and_the_module_still_runs_in_a_later_job() {
+    let mut agent = Agent::new(AgentOptions::default());
+    let out = agent.scope(|scope| {
+        scope.set_import_hook(|scope, r| {
+            let m = scope.compile_module("log.push('lib'); export var x = 1;", &r.request.specifier)?;
+            scope.link_module(m, |scope, _, _| {
+                let e = scope.new_error(crate::embed::ErrorKind::TypeError, "no requests")?;
+                Err(Thrown::Value(e))
+            })?;
+            scope.finish_import(r.id, Ok(m))
+        });
+        let _ = scope.run_script(
+            "globalThis.log = []; import('x').then(ns => { log.push('then ' + ns.x); globalThis.out = log.join(); }); log.push('sync');",
+        );
+        match scope.run_script("out") {
+            Ok(Outcome::Value(v)) => scope.to_text(v).unwrap_or_default(),
+            _ => String::new(),
+        }
+    });
+    assert_eq!(out, "sync,lib,then 1");
+}

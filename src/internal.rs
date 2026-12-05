@@ -83,6 +83,14 @@ pub(crate) enum InternalCell {
         env: Value,
         slot: u32,
     },
+    /// A dynamic import the embedder has finished: its promise, the
+    /// module it gave, and whether that module's evaluation has begun
+    /// (the cell is the reaction to its load, then to its evaluation).
+    DynamicImport {
+        promise: Value,
+        module: Value,
+        evaluating: bool,
+    },
 }
 
 impl Trace for InternalCell {
@@ -111,6 +119,9 @@ impl Trace for InternalCell {
             InternalCell::Buffer(_) => {}
             InternalCell::Module(m) => m.trace(out),
             InternalCell::ImportRef { env, .. } => out.push(*env),
+            InternalCell::DynamicImport {
+                promise, module, ..
+            } => out.extend([*promise, *module]),
         }
     }
 
@@ -126,7 +137,7 @@ impl Trace for InternalCell {
             // Its size alone: its lists are filled after it is made, and
             // what a cell counts may not change while it lives.
             InternalCell::Module(_) => std::mem::size_of::<crate::interp::modules::ModuleRecord>(),
-            InternalCell::ImportRef { .. } => 0,
+            InternalCell::ImportRef { .. } | InternalCell::DynamicImport { .. } => 0,
         }
     }
 }

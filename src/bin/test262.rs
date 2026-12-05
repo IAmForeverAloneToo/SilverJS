@@ -43,11 +43,11 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use silverjs::agent::{
-    Agent, AgentOptions, Local, Outcome as RunOutcome, PropertyDescriptor, Scope,
+    Agent, AgentOptions, Global, Local, Outcome as RunOutcome, PropertyDescriptor, Scope,
 };
 use silverjs::compiler::CompileError;
 use silverjs::parser::{Goal, parse_with_stack};
-use silverjs::{ErrorKind, JsResult, PromiseState, Thrown};
+use silverjs::{ErrorKind, ImportId, JsResult, ModuleRequest, PromiseState, Thrown};
 
 /// The Test262 revision the expectations are measured on.
 const REVISION: &str = "2e58f87d8350ad51224617a041c6e041d52f8444";
@@ -510,18 +510,138 @@ fn install_host<'s>(
 }
 
 /// Runs a test in one mode: a fresh agent, the harness, then the test.
+/// The modules the runner has made, by path and type (a page's module
+/// map's key): the same module for every request of the same path and
+/// type, the path's text module another than its source text module.
+type ModuleMap = Rc<RefCell<Vec<(String, Global)>>>;
+
+/// The imports the engine has asked the runner for, not finished yet:
+/// each id, its referrer's URL and its request.
+type ImportQueue = Rc<RefCell<Vec<(ImportId, String, ModuleRequest)>>>;
+
+/// How a module test's evaluation went on: ended as its negative phase
+/// wants, or running (its promise, which later jobs may settle).
+enum ModuleRun {
+    Done,
+    Running(Global),
+}
+
+/// The module at `path`, made the first time it is asked for: a JSON
+/// module for `type: 'json'`, a text module for `type: 'text'`, else a
+/// source text module (not linked here).
+fn fetch_module<'s>(
+    scope: &mut Scope<'s>,
+    map: &ModuleMap,
+    path: &str,
+    attributes: &[(String, String)],
+) -> JsResult<'s, Local<'s>> {
+    let kind = attributes
+        .iter()
+        .find(|(k, _)| k == "type")
+        .map(|(_, v)| v.as_str());
+    let key = match kind {
+        None => path.to_owned(),
+        Some(t) => format!("{path} {t}"),
+    };
+    let cached = map.borrow().iter().position(|(p, _)| *p == key);
+    if let Some(i) = cached {
+        let map = map.borrow();
+        return Ok(scope.get_global(&map[i].1));
+    }
+    let Ok(text) = std::fs::read_to_string(path) else {
+        let e = scope.new_error(ErrorKind::TypeError, &format!("no module at {path}"))?;
+        return Err(Thrown::Value(e));
+    };
+    let m = match kind {
+        None => scope.compile_module(&text, path)?,
+        Some("json") => scope.json_module(&text, path)?,
+        Some("text") => {
+            let Ok(s) = scope.string(&text) else {
+                return Err(Thrown::Terminated);
+            };
+            scope.default_export_module(s, path)?
+        }
+        // The reference browser's words for a type it does not load.
+        Some(t) => {
+            let e = scope.new_error(
+                ErrorKind::TypeError,
+                &format!("\"{t}\" is not a valid module type."),
+            )?;
+            return Err(Thrown::Value(e));
+        }
+    };
+    let g = scope.global(m);
+    map.borrow_mut().push((key, g));
+    Ok(m)
+}
+
+/// The module at `path`, made and linked: every request of every module
+/// it reaches given its module.
+fn load_module<'s>(
+    scope: &mut Scope<'s>,
+    map: &ModuleMap,
+    path: &str,
+    attributes: &[(String, String)],
+) -> JsResult<'s, Local<'s>> {
+    let m = fetch_module(scope, map, path, attributes)?;
+    scope.link_module(m, |scope, referrer, request| {
+        let base = scope.module_url(referrer);
+        let path = resolve_specifier(&base, &request.specifier);
+        fetch_module(scope, map, &path, &request.attributes)
+    })?;
+    Ok(m)
+}
+
+/// Finishes the imports asked for (each specifier resolved against its
+/// referrer's URL, the test's for a script's), runs the jobs, and again
+/// while finishing them asks for more.
+fn finish_imports(
+    scope: &mut Scope<'_>,
+    queue: &ImportQueue,
+    map: &ModuleMap,
+    test_url: &str,
+) -> Result<(), String> {
+    loop {
+        let asked = std::mem::take(&mut *queue.borrow_mut());
+        if asked.is_empty() {
+            return Ok(());
+        }
+        for (id, referrer, request) in asked {
+            let finished = scope.nested(|scope| {
+                let base = if referrer.is_empty() {
+                    test_url
+                } else {
+                    &referrer
+                };
+                let path = resolve_specifier(base, &request.specifier);
+                let r = match load_module(scope, map, &path, &request.attributes) {
+                    Ok(m) => Ok(m),
+                    Err(Thrown::Value(e)) => Err(e),
+                    Err(Thrown::Terminated) => return false,
+                };
+                scope.finish_import(id, r).is_ok()
+            });
+            if !finished {
+                return Err("timeout".to_owned());
+            }
+        }
+        if scope.run_jobs().is_err() {
+            return Err("timeout".to_owned());
+        }
+    }
+}
+
 /// A module test's module, its fixtures loaded as it asks for them (the
 /// runner is the host: the engine reads no file): whether it ended as its
-/// negative phase wants (`Ok(true)`), or ran through (`Ok(false)`).
+/// negative phase wants, or is running.
 fn run_module_test(
     scope: &mut Scope<'_>,
-    root: &Path,
-    test: &str,
+    map: &ModuleMap,
+    url: &str,
     source: &str,
     negative: Option<&str>,
     want: &str,
-) -> Result<bool, String> {
-    let url = root.join(test).to_string_lossy().replace('\\', "/");
+) -> Result<ModuleRun, String> {
     fn ended<'s>(
         scope: &mut Scope<'s>,
         e: Local<'s>,
@@ -532,54 +652,52 @@ fn run_module_test(
         at.is_some_and(|p| phases.contains(&p))
             && constructor_name(scope, e).as_deref() == Some(want)
     }
-    let m = match scope.compile_module(source, &url) {
+    let m = match scope.compile_module(source, url) {
         Ok(m) => m,
         Err(Thrown::Value(e)) => {
             if ended(scope, e, negative, want, &["parse", "early"]) {
-                return Ok(true);
+                return Ok(ModuleRun::Done);
             }
             return Err(format!("test: threw {}", describe(scope, e)));
         }
         Err(Thrown::Terminated) => return Err("timeout".to_owned()),
     };
-    let mut made: Vec<(String, Local<'_>)> = vec![(url.clone(), m)];
+    let g = scope.global(m);
+    map.borrow_mut().push((url.to_owned(), g));
     let linked = scope.link_module(m, |scope, referrer, request| {
         let base = scope.module_url(referrer);
         let path = resolve_specifier(&base, &request.specifier);
-        if let Some((_, m)) = made.iter().find(|(p, _)| *p == path) {
-            return Ok(*m);
-        }
-        if !request.attributes.is_empty() {
-            let e =
-                scope.new_error(ErrorKind::TypeError, "import attributes are not loaded yet")?;
-            return Err(Thrown::Value(e));
-        }
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            let e = scope.new_error(ErrorKind::TypeError, &format!("no module at {path}"))?;
-            return Err(Thrown::Value(e));
-        };
-        let m = scope.compile_module(&text, &path)?;
-        made.push((path, m));
-        Ok(m)
+        fetch_module(scope, map, &path, &request.attributes)
     });
     match linked {
         Ok(()) => {}
         Err(Thrown::Value(e)) => {
             if ended(scope, e, negative, want, &["resolution", "parse", "early"]) {
-                return Ok(true);
+                return Ok(ModuleRun::Done);
             }
             return Err(format!("test: did not link: {}", describe(scope, e)));
         }
         Err(Thrown::Terminated) => return Err("timeout".to_owned()),
     }
-    let p = match scope.evaluate_module(m) {
-        Ok(p) => p,
-        Err(Thrown::Value(e)) => return Err(format!("test: threw {}", describe(scope, e))),
-        Err(Thrown::Terminated) => return Err("timeout".to_owned()),
-    };
+    match scope.evaluate_module(m) {
+        Ok(p) => Ok(ModuleRun::Running(scope.global(p))),
+        Err(Thrown::Value(e)) => Err(format!("test: threw {}", describe(scope, e))),
+        Err(Thrown::Terminated) => Err("timeout".to_owned()),
+    }
+}
+
+/// How a module test's evaluation ended once the jobs have run: whether
+/// as its negative phase wants (`Ok(true)`).
+fn module_ended(
+    scope: &mut Scope<'_>,
+    promise: &Global,
+    negative: Option<&str>,
+    want: &str,
+) -> Result<bool, String> {
+    let p = scope.get_global(promise);
     match scope.promise_state(p) {
         Some((PromiseState::Rejected, e)) => {
-            if ended(scope, e, negative, want, &["runtime"]) {
+            if negative == Some("runtime") && constructor_name(scope, e).as_deref() == Some(want) {
                 return Ok(true);
             }
             Err(format!("test: threw {}", describe(scope, e)))
@@ -626,10 +744,21 @@ fn run_mode(
     let printed = Rc::new(RefCell::new(Vec::new()));
     let negative = fm.negative_phase.as_deref();
     let want = fm.negative_type.as_deref().unwrap_or("SyntaxError");
+    let url = root.join(test_path).to_string_lossy().replace('\\', "/");
+    let map: ModuleMap = Rc::default();
+    let queue: ImportQueue = Rc::default();
     agent.scope(|scope| {
         if install_host(scope, &printed).is_err() {
             return Err("the host's natives did not install".to_owned());
         }
+        // The runner is the host `import()` asks: each request queued,
+        // finished after the scripts (and their jobs) have run.
+        let asked = Rc::clone(&queue);
+        scope.set_import_hook(move |_, r| {
+            asked.borrow_mut().push((r.id, r.referrer_url, r.request));
+            Ok(())
+        });
+        let mut evaluation: Option<Global> = None;
         let mut scripts: Vec<(String, Rc<str>)> = Vec::new();
         if !has("raw") {
             for name in ["assert.js", "sta.js"] {
@@ -654,11 +783,11 @@ fn run_mode(
         for (i, (name, text)) in scripts.iter().enumerate() {
             let is_test = i == last;
             if is_test && has("module") {
-                let done = scope.nested(|scope| {
-                    run_module_test(scope, root, test_path, source, negative, want)
-                })?;
-                if done {
-                    return Ok(());
+                let run = scope
+                    .nested(|scope| run_module_test(scope, &map, &url, source, negative, want))?;
+                match run {
+                    ModuleRun::Done => return Ok(()),
+                    ModuleRun::Running(p) => evaluation = Some(p),
                 }
                 break;
             }
@@ -688,6 +817,12 @@ fn run_mode(
             if done {
                 return Ok(());
             }
+        }
+        finish_imports(scope, &queue, &map, &url)?;
+        if let Some(p) = &evaluation
+            && scope.nested(|scope| module_ended(scope, p, negative, want))?
+        {
+            return Ok(());
         }
         if let Some(phase) = negative {
             return Err(format!("completed, wanted a {phase} {want}"));

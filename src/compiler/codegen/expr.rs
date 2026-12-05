@@ -210,7 +210,27 @@ impl Gen<'_, '_> {
                 self.free_args(list);
                 self.free(c);
             }
-            Expr::ImportMeta | Expr::Import { .. } => return Err(unsupported("modules", span)),
+            Expr::ImportMeta => {
+                self.pos(span);
+                self.emit(Op::ImportMeta, &[]);
+            }
+            Expr::Import { source, options } => {
+                // The specifier, then the options, each evaluated before
+                // either is converted (section 13.3.10.1).
+                self.expr(*source)?;
+                let s = self.alloc();
+                self.reg_op(Op::Star, s);
+                let o = self.alloc();
+                match options {
+                    Some(e) => self.expr(*e)?,
+                    None => self.emit(Op::LdaUndefined, &[]),
+                }
+                self.reg_op(Op::Star, o);
+                self.pos(span);
+                self.emit(Op::ImportCall, &[i64::from(s), i64::from(o)]);
+                self.free(o);
+                self.free(s);
+            }
             Expr::Yield { arg, delegate } => self.yield_expr(*arg, *delegate, span)?,
             Expr::Await(e) => {
                 // Suspended on its operand; resumed, a rejection throws.

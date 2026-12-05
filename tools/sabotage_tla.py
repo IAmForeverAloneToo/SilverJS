@@ -32,7 +32,7 @@ cases = [
      '.and_then(|r| r.async_order.map(|o| u64::MAX - o))\n'),
     # A module that awaits is its promise's reaction.
     ('src/builtins/promise.rs',
-     'agent.is_callable(f) || agent.is_async_driver(f) || agent.is_module(f)',
+     'agent.is_callable(f) || agent.is_async_driver(f) || agent.is_module_reaction(f)',
      'agent.is_callable(f) || agent.is_async_driver(f)'),
     # A rejection reaches every module waiting on it.
     (M, '            self.module_rejected(p, error)?;\n', '            let _ = p;\n'),

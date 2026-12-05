@@ -252,6 +252,19 @@ fn member_name(s: &[u16], i: usize, wanted: &'static str) -> Result<(Vec<u16>, u
 }
 
 impl Agent {
+    /// A JSON module's value (section 16.2.1.8, ParseJSONModule): `s`
+    /// parsed as `JSON.parse` would, or the SyntaxError it would throw.
+    /// The value is unrooted: the caller keeps it.
+    pub(crate) fn parse_json_module(&mut self, s: &[u16]) -> Res<Value> {
+        let base = self.vm.temps.len();
+        let r = match self.parse_json(s, &mut None) {
+            Ok(v) => Ok(v),
+            Err(f) => Err(self.json_error(s, f)),
+        };
+        self.vm.temps.truncate(base);
+        r
+    }
+
     /// ParseJSON's value of `s`, its heap values rooted in `temps` (the
     /// caller truncates them), and, when `nodes` is asked for, the parse
     /// records of every value (the root's first).
