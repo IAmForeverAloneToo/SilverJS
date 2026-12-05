@@ -733,8 +733,12 @@ memoization already removes the security reason for one.
 3: J1 99% of the parse-phase tests (every negative syntax test and the
 parse of every positive one); J2 35%; J3 65%; J4 90% with Temporal
 set aside (the lead, 2026-11-23: 38,619 of 42,910, the module tests
-counted); J5 93%; J6 no regression (the expectations file only
-shrinks). J7, before the
+counted); J5, with Temporal set aside, no regression from J4's
+close (42,991 of 43,162, 99.6%) and the tests J5 brings passing
+(`IsHTMLDDA`, another realm's errors, the global code's, `$262.agent`)
+(the lead, 2026-12-05: the 93% first set here cannot be met with
+Temporal aside for J9, its 4,616 tests capping the set near 90.3%); J6
+no regression (the expectations file only shrinks). J7, before the
 replacement is allowed (the lead, 2026-11-20), on the measured set with
 Temporal set aside: at least QuickJS-ng's 98.95% in aggregate, and no
 test of `test262/quickjs-ng-passes.txt` failing unless its failure is
@@ -1055,8 +1059,10 @@ no gate while that session is benching; its next gated push takes it.
   moved to `js/src/bindings/`, the SilverJS backend in `js` with every
   native ported, Intl and wasm (zero-copy external stores) on it,
   compiled bindings cached, the differential mode, `silverjs_gen` and
-  `silverjs_bytecode`. Targets: Test262 93%; every js crate test passing
-  on both backends; a realm made in at most QuickJS's 5.3 ms.
+  `silverjs_bytecode`. Targets: Test262, Temporal aside, no regression
+  from 99.6% and J5's own tests passing (section 1.7); every js crate
+  test passing on both backends; a realm made in at most QuickJS's
+  5.3 ms.
 - **J6. Fast and small** (6 to 8 weeks): shapes and transitions,
   inline caches, elements kinds, ropes and atoms tuned, lazy
   compiling, the write barrier turned on with incremental marking and
