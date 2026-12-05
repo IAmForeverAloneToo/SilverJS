@@ -149,6 +149,38 @@ impl Agent {
         self.new_buffer_of(proto, len, max, ObjectKind::ArrayBuffer)
     }
 
+    /// An `ArrayBuffer` over `bytes`, which it takes without a copy (the
+    /// embedder's, J5.2d): the limit and the heap's accounting as
+    /// `new ArrayBuffer`'s.
+    pub(crate) fn adopt_buffer(&mut self, bytes: Vec<u8>) -> Res<Value> {
+        let len = bytes.len();
+        if len > MAX_BYTES {
+            return Err(self.range_error("Invalid array buffer length"));
+        }
+        if self.reserve(len + 128).is_err() {
+            return Err(self.range_error("Array buffer allocation failed"));
+        }
+        let proto = self.realm().intrinsics.array_buffer_prototype;
+        self.vm.temps.push(proto);
+        let cell = self.alloc_internal(InternalCell::Buffer(Box::new(Buffer {
+            bytes,
+            max: None,
+            detached: false,
+        })));
+        let made = cell.and_then(|cell| {
+            self.vm.temps.push(cell);
+            let o = self.alloc_object(ObjectCell::with_internal(
+                proto,
+                ObjectKind::ArrayBuffer,
+                vec![cell],
+            ));
+            self.vm.temps.pop();
+            o
+        });
+        self.vm.temps.pop();
+        made
+    }
+
     /// An `ArrayBuffer` or, by `kind`, a `SharedArrayBuffer`.
     pub(super) fn new_buffer_of(
         &mut self,

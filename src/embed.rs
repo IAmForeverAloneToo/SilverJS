@@ -429,6 +429,37 @@ impl<'a> Scope<'a> {
                 .is_some()
     }
 
+    /// An `ArrayBuffer` over `bytes`, taken without a copy (J5.2d): a
+    /// host's answer of bytes, a wasm memory's store. Its limit is `new
+    /// ArrayBuffer`'s: past it, a RangeError is thrown.
+    pub fn array_buffer_from(&mut self, bytes: Vec<u8>) -> JsResult<'a, Local<'a>> {
+        self.realm_ready()?;
+        let r = self.agent_mut().adopt_buffer(bytes);
+        let v = self.lift(r)?;
+        Ok(self.local_of(v))
+    }
+
+    /// `f` given the bytes of `buffer` (an `ArrayBuffer` or a
+    /// `SharedArrayBuffer`) in place, to read or write (J5.2d): no script
+    /// runs meanwhile. `None` for a detached buffer or anything else.
+    pub fn with_array_buffer_bytes<R>(
+        &mut self,
+        buffer: Local<'_>,
+        f: impl FnOnce(&mut [u8]) -> R,
+    ) -> Option<R> {
+        let o = self.value_of(buffer).as_object()?;
+        let heap = &mut self.agent_mut().heap;
+        let kind = heap.objects.get(o)?.kind();
+        if !matches!(
+            kind,
+            crate::object::ObjectKind::ArrayBuffer | crate::object::ObjectKind::SharedArrayBuffer
+        ) {
+            return None;
+        }
+        heap.with_buffer(o, |b| (!b.detached).then(|| f(&mut b.bytes)))
+            .flatten()
+    }
+
     /// Whether `v` is a function.
     pub fn is_function(&self, v: Local<'_>) -> bool {
         let v = self.value_of(v);

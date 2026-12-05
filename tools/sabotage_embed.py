@@ -1,6 +1,7 @@
 """SilverJS's sabotage of the embedding API's values (J5.2a): `true`
-made, and ToNumber's throw carried back. Each break undoes one; a
-builtins test must then fail. One break at a time, restored byte for
+made, and ToNumber's throw carried back; and its bytes (J5.2d): a
+host's bytes adopted as an ArrayBuffer, a detached one's bytes not
+lent. Each break undoes one; a builtins test must then fail. One break at a time, restored byte for
 byte. Prints which tests each break fails, then every one of those tests
 no break failed.
 
@@ -24,6 +25,11 @@ cases = [
     # What ToNumber throws comes back.
     ('src/embed.rs', 'let r = self.agent_mut().number(v);\n        self.lift(r)',
      'let r = self.agent_mut().number(v);\n        Ok(r.unwrap_or(f64::NAN))'),
+    # A host's bytes become an ArrayBuffer.
+    ('src/builtins/typed.rs', '                ObjectKind::ArrayBuffer,\n',
+     '                ObjectKind::Ordinary,\n'),
+    # A detached buffer lends no bytes.
+    ('src/embed.rs', '(!b.detached).then(|| f(&mut b.bytes))', '(true).then(|| f(&mut b.bytes))'),
 ]
 
 env = dict(os.environ)

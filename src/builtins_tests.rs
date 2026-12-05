@@ -1075,6 +1075,67 @@ fn the_embedder_makes_and_reads_booleans_null_and_their_conversions() {
 }
 
 #[test]
+fn the_embedder_hands_over_bytes_and_reads_them_in_place() {
+    // J5.2d: a host's bytes become an ArrayBuffer without a copy, and a
+    // buffer's bytes are read and written where they are.
+    let mut agent = Agent::new(AgentOptions::default());
+    agent.scope(|scope| {
+        let Ok(global) = scope.global_object() else {
+            panic!("no global object");
+        };
+        let b = scope
+            .array_buffer_from(vec![1, 2, 3])
+            .unwrap_or_else(|_| panic!("array_buffer_from"));
+        let key = scope.key("b");
+        assert!(scope.define_property(global, key, crate::agent::PropertyDescriptor::data(b)));
+    });
+    assert_eq!(
+        text_in(
+            &mut agent,
+            "var u = new Uint8Array(b); u[0] = 9; [b.byteLength, u.join(), b instanceof ArrayBuffer].join()"
+        ),
+        "3,9,2,3,true"
+    );
+    agent.scope(|scope| {
+        let Ok(global) = scope.global_object() else {
+            panic!("no global object");
+        };
+        let key = scope.key("b");
+        let b = scope
+            .get_property(global, key)
+            .unwrap_or_else(|_| panic!("b"));
+        let read = scope.with_array_buffer_bytes(b, |bytes| {
+            let before = bytes.to_vec();
+            if let Some(x) = bytes.get_mut(1) {
+                *x = 8;
+            }
+            before
+        });
+        assert_eq!(read, Some(vec![9, 2, 3]));
+        let key = scope.key("u");
+        let u = scope
+            .get_property(global, key)
+            .unwrap_or_else(|_| panic!("u"));
+        assert_eq!(scope.with_array_buffer_bytes(u, |_| ()), None);
+    });
+    assert_eq!(text_in(&mut agent, "u.join()"), "9,8,3");
+    assert_eq!(
+        text_in(&mut agent, "var c = b.transfer(); c.byteLength"),
+        "3"
+    );
+    agent.scope(|scope| {
+        let Ok(global) = scope.global_object() else {
+            panic!("no global object");
+        };
+        let key = scope.key("b");
+        let b = scope
+            .get_property(global, key)
+            .unwrap_or_else(|_| panic!("b"));
+        assert_eq!(scope.with_array_buffer_bytes(b, |bytes| bytes.len()), None);
+    });
+}
+
+#[test]
 fn the_embedders_natives_run_and_throw_through_the_api() {
     let mut agent = Agent::new(AgentOptions::default());
     agent.scope(|scope| {
