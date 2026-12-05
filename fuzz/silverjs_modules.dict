@@ -1,0 +1,13 @@
+# Tokens for silverjs_modules, whose input is bytes, not source: a graph's
+# first byte (its module count), then each module's flags (bit 0: it
+# awaits; bits 1 to 3: 0 throws before, 1 after) and its imports' mask.
+"\x00"
+"\x01"
+"\x02"
+"\x03"
+"\x05"
+"\x3f"
+"\x01\x02"
+"\x00\x01"
+"\x03\x3f"
+"\x05\x03\x01\x02\x00\x01"
