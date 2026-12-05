@@ -421,24 +421,30 @@ impl Agent {
     }
 
     /// GetFunctionRealm (section 7.3.24): the realm a function was made
-    /// in (a bound function's target's); anything else, the current.
-    pub(crate) fn function_realm(&self, f: Value) -> RealmIndex {
+    /// in (a bound function's or a proxy's target's); anything else, the
+    /// current. A revoked proxy's is a TypeError (step 4.a).
+    pub(crate) fn function_realm(&mut self, f: Value) -> Res<RealmIndex> {
         let mut at = f;
         // A chain of bound functions, each made over a function already.
         loop {
             match self.callable(at) {
                 Some(Callable::Code { unit, .. }) => {
-                    return self.vm.unit(unit).map_or(self.vm.current, |u| u.realm);
+                    return Ok(self.vm.unit(unit).map_or(self.vm.current, |u| u.realm));
                 }
-                Some(Callable::Native { realm, .. }) => return realm,
-                // A proxy's target's (a revoked proxy's: the current).
+                Some(Callable::Native { realm, .. }) => return Ok(realm),
                 Some(Callable::Proxy) => {
-                    at = at
+                    let target = at
                         .as_object()
                         .and_then(|o| self.heap.objects.get(o))
                         .and_then(|c| c.internal().first().copied())
-                        .filter(|t| !t.is_null())
-                        .unwrap_or(Value::UNDEFINED);
+                        .unwrap_or(Value::NULL);
+                    if target.is_null() {
+                        return Err(self.throw_error(
+                            ErrorType::TypeError,
+                            "Cannot perform 'GetFunctionRealm' on a proxy that has been revoked",
+                        ));
+                    }
+                    at = target;
                 }
                 Some(Callable::Bound) => {
                     at = at
@@ -447,7 +453,7 @@ impl Agent {
                         .and_then(|c| c.internal().first().copied())
                         .unwrap_or(Value::UNDEFINED);
                 }
-                None => return self.vm.current,
+                None => return Ok(self.vm.current),
             }
         }
     }
@@ -2144,9 +2150,19 @@ impl Agent {
                     | Op::GetPrivate
                     | Op::SetPrivate
                     | Op::HasPrivate
-                    | Op::ThrowSuperDelete
-                    | Op::ReturnDerived => {
+                    | Op::ThrowSuperDelete => {
                         tri!(self.class_op(op, &mut r, base, u, fi), start);
+                    }
+                    Op::ReturnDerived => {
+                        // [[Construct]]'s check, past the body (section
+                        // 10.2.2): no handler of the constructor's own
+                        // catches what it throws.
+                        if let Err(e) = self.class_op(op, &mut r, base, u, fi) {
+                            if let Some(top) = self.vm.frames.last_mut() {
+                                top.pc = u32::MAX;
+                            }
+                            fail!(e)
+                        }
                     }
                     Op::SuperCall | Op::SuperCallSpread | Op::SuperCallForward => {
                         let (fr, ntr) = (r.u(), r.u());
@@ -2467,7 +2483,7 @@ impl Agent {
                 return Ok(proto);
             }
         }
-        let realm = self.function_realm(ctor);
+        let realm = self.function_realm(ctor)?;
         Ok(self
             .vm
             .realms

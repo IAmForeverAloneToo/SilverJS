@@ -808,6 +808,8 @@ impl Agent {
                         return Ok(Serial::Text(out));
                     }
                     Some(ObjectKind::Boolean) => value = inner.unwrap_or(Value::FALSE),
+                    // Its BigInt, which is refused below (step 4.d).
+                    Some(ObjectKind::BigInt) => value = inner.unwrap_or(Value::UNDEFINED),
                     _ => {}
                 }
             }

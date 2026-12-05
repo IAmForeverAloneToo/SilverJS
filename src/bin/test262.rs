@@ -108,8 +108,19 @@ const NOT_RUN: &[&str] = &["tail-call-optimization", "error-stack-accessor"];
 /// with its harness, the J4.6c Test262 page, failing with SilverJS's
 /// message); and an eval's global `var`s and functions made one by one,
 /// so that a function whose global property cannot be defined leaves
-/// those made before it (the J4.6e Test262 page, Chrome 158.0.8127.108).
+/// those made before it (the J4.6e Test262 page, Chrome 158.0.8127.108);
+/// and a logical assignment's computed key converted again for the
+/// write, a keyed destructuring target's reference made after its
+/// value is read, and a `var` or strict assignment resolved after its
+/// right side runs (the J4.8 Test262 page, Chrome 158.0.8127.108, each
+/// failing as SilverJS does).
 const CHROME_CHOICES: &[&str] = &[
+    "test/language/expressions/logical-assignment/lgcl-and-assignment-operator-topropertykey-once.js",
+    "test/language/expressions/logical-assignment/lgcl-nullish-assignment-operator-topropertykey-once.js",
+    "test/language/expressions/logical-assignment/lgcl-or-assignment-operator-topropertykey-once.js",
+    "test/language/destructuring/binding/keyed-destructuring-property-reference-target-evaluation-order-with-bindings.js",
+    "test/language/identifier-resolution/assign-to-global-undefined.js",
+    "test/language/statements/variable/binding-resolution.js",
     "test/built-ins/Function/prototype/arguments/prop-desc.js",
     "test/built-ins/Function/prototype/caller-arguments/accessor-properties.js",
     "test/built-ins/Function/prototype/caller/prop-desc.js",
@@ -287,7 +298,9 @@ fn front_matter(source: &str) -> FrontMatter {
     };
     let yaml = source.get(start + 5..start + len).unwrap_or("");
     let mut key = String::new();
-    for line in yaml.lines() {
+    // Lines end at a CR, an LF or both: a test of line terminators
+    // writes its front matter with its own.
+    for line in yaml.split(['\r', '\n']) {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -1115,6 +1128,14 @@ fn main() {
         Some(rev) if rev == REVISION => {}
         Some(rev) => eprintln!("test262: the checkout is at {rev}, the pin is {REVISION}"),
         None => eprintln!("test262: cannot read the checkout's revision; the pin is {REVISION}"),
+    }
+    // A checkout whose line ends git converted (core.autocrlf) changes
+    // what the line-terminator tests read: the files must be upstream's
+    // bytes (`* -text` in the checkout's .git/info/attributes).
+    if std::fs::read(root.join("harness/assert.js")).is_ok_and(|b| b.contains(&b'\r')) {
+        eprintln!(
+            "test262: the checkout's line ends were converted to CRLF; check it out again with `* -text` in .git/info/attributes"
+        );
     }
     let mut tests = Vec::new();
     for r in ROOTS {

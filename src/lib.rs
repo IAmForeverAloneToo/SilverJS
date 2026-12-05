@@ -51,6 +51,8 @@ mod builtins_tests;
 #[cfg(test)]
 mod class_tests;
 #[cfg(test)]
+mod cleanup_tests;
+#[cfg(test)]
 mod collection_tests;
 #[cfg(test)]
 mod compiler_tests;

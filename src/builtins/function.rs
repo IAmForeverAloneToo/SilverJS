@@ -19,12 +19,12 @@ pub(crate) const PROTO: &[Entry] = &[
     method("toString", 0, to_string),
     entry(
         Name::Str("arguments"),
-        What::Accessor(legacy_get, legacy_set),
+        What::Accessor(arguments_get, legacy_set),
         CONFIGURABLE,
     ),
     entry(
         Name::Str("caller"),
-        What::Accessor(legacy_get, legacy_set),
+        What::Accessor(caller_get, legacy_set),
         CONFIGURABLE,
     ),
     entry(
@@ -61,13 +61,91 @@ fn is_sloppy_function(agent: &Agent, f: Value) -> bool {
 
 /// `Function.prototype.caller` and `arguments`, as the reference browser
 /// has them (docs/chrome-surface.md): accessors of their own (`get
-/// caller` and the like, not `%ThrowTypeError%`), answering null for a
-/// sloppy function (no caller is exposed) and throwing for the rest.
-fn legacy_get(agent: &mut Agent, c: Call) -> Res<Value> {
+/// caller` and the like, not `%ThrowTypeError%`), answering for a
+/// sloppy function and throwing for the rest.
+///
+/// `caller`'s getter, as the reference browser has it (the J4.8 caller
+/// probe): while a sloppy function runs, the function that called it,
+/// if that is sloppy code too; null for a strict caller, a native's
+/// (`map`'s), a script's top level, or a function not running. Eval
+/// code and the `call`, `apply` and `eval` natives are looked through.
+fn caller_get(agent: &mut Agent, c: Call) -> Res<Value> {
     if is_sloppy_function(agent, c.this) {
-        Ok(Value::NULL)
+        Ok(caller_of(agent, c.this))
     } else {
         throw_type_error(agent, c)
+    }
+}
+
+/// `arguments`'s getter, as the reference browser has it: while a
+/// sloppy function runs, a new arguments object of its latest call's
+/// arguments, not mapped to its parameters; null when it is not running.
+fn arguments_get(agent: &mut Agent, c: Call) -> Res<Value> {
+    if !is_sloppy_function(agent, c.this) {
+        return throw_type_error(agent, c);
+    }
+    let frame = agent
+        .vm
+        .frames
+        .iter()
+        .rev()
+        .find(|fr| fr.closure == c.this)
+        .copied();
+    match frame {
+        Some(frame) => agent.make_arguments(&frame, false),
+        None => Ok(Value::NULL),
+    }
+}
+
+fn caller_of(agent: &Agent, f: Value) -> Value {
+    let frames = &agent.vm.frames;
+    let Some(top) = frames.iter().rposition(|fr| fr.closure == f) else {
+        return Value::NULL;
+    };
+    let looked_through = |callee: Value| match agent.callable(callee) {
+        Some(Callable::Native { id, .. }) => [
+            super::id_of(super::table::FUNCTION_PROTO, "call"),
+            super::id_of(super::table::FUNCTION_PROTO, "apply"),
+            super::id_of(super::table::GLOBAL, "eval"),
+        ]
+        .contains(&Some(id)),
+        _ => false,
+    };
+    let mut j = top;
+    loop {
+        // The natives between frame j - 1 and frame j.
+        if agent
+            .vm
+            .natives
+            .iter()
+            .any(|n| n.below as usize == j && !looked_through(n.callee))
+        {
+            return Value::NULL;
+        }
+        let Some(below) = j.checked_sub(1).and_then(|k| frames.get(k)) else {
+            return Value::NULL;
+        };
+        if below.closure.is_undefined() {
+            // Eval code is looked through; a script's top level has none.
+            let eval = agent
+                .vm
+                .unit(below.unit)
+                .is_some_and(|u| matches!(u.origin, crate::interp::Origin::Eval { .. }));
+            if !eval {
+                return Value::NULL;
+            }
+            j -= 1;
+            continue;
+        }
+        let sloppy = match agent.callable(below.closure) {
+            Some(Callable::Code { unit, func, .. }) => agent
+                .vm
+                .unit(unit)
+                .and_then(|u| u.code.functions.get(func as usize))
+                .is_some_and(|f| !f.strict),
+            _ => false,
+        };
+        return if sloppy { below.closure } else { Value::NULL };
     }
 }
 

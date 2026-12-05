@@ -149,6 +149,7 @@ before the next step goes on.
 | J4.7a | +7% | +8% | calls +7%, prop_poly +7% |
 | J4.7b | +3% | +4% | calls +4% (closures had climbed to +14%: the job runner's module path inlined; made cold, +1%) |
 | J4.7c | +9% | +9% | calls +9%; the three 4 to 6 points over J4.7b (perf item below) |
+| J4.8 | +10% | +8% | prop_poly +8% (layout, as J4.7c's; the dispatch prologue's step next) |
 
 ### Perf item (J4.7c, for the cleanup step after modules)
 
@@ -164,3 +165,18 @@ layout or inlining moved by the new code outside the loop (the module
 host's functions, the job runner's wider module check), as with J4.7b's
 closures rise. The lead time-boxed the chase (2026-12-05): it is fixed
 in the cleanup step, not in J4.7c.
+
+Found (J4.8): layout. A sampling profile of J4.7b and J4.7c gives the
+same functions in the same shares, J4.7c's extra time all in the
+interpreter loop's dispatch block, whose code (dumpbin of both builds)
+is 0x20 bytes longer with one more spill of the instruction's pc and
+starts at another 64-byte offset. Built with every function and every
+block not fallen into aligned (`-align-all-functions=6`,
+`-align-all-nofallthru-blocks=5`), J4.7b's own code runs as J4.7c's
+does (`prop_mono` +10% against +1% unaligned), and the two aligned
+builds are within 1 to 3 points of each other. The lead accepted J4.7c
+on that evidence (2026-12-05). The cure is the dispatch block itself:
+it reloads the agent, recomputes the current realm's and the top
+frame's addresses and stores the pc at every instruction; a step of its
+own makes it lean, its bar every micro-bench at or under the anchor in
+both layouts.

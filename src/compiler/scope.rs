@@ -40,6 +40,11 @@ pub(crate) enum ScopeKey {
     Stmt(StmtId),
     TryBlock(StmtId),
     Catch(StmtId),
+    /// A catch block whose parameter is a pattern: its lexical names in
+    /// a scope of their own, inside the parameter's (section 14.15.2:
+    /// the block's environment is made after the parameter's, so a
+    /// closure in a parameter's initializer does not see them).
+    CatchBody(StmtId),
     Finally(StmtId),
     Class(ClassId),
 }
@@ -1033,9 +1038,25 @@ impl<'a> Walker<'a> {
                 if let Some(c) = handler {
                     let s = self.sibling(ScopeKind::Catch, ScopeKey::Catch(id));
                     self.work.push(Item::Leave);
-                    self.push_stmts(&c.body);
+                    let pattern = c
+                        .param
+                        .is_some_and(|p| !matches!(self.program.ast.pat(p).kind, Pat::Ident(_)));
+                    if pattern {
+                        let func = self.a.scope(s).func;
+                        let b = self.new_scope(
+                            ScopeKind::Block,
+                            Some(s),
+                            func,
+                            ScopeKey::CatchBody(id),
+                        );
+                        self.work.push(Item::Leave);
+                        self.push_stmts(&c.body);
+                        self.work.push(Item::Enter(b));
+                    } else {
+                        self.push_stmts(&c.body);
+                    }
                     if let Some(p) = c.param {
-                        if !matches!(self.program.ast.pat(p).kind, Pat::Ident(_)) {
+                        if pattern {
                             self.pattern_catches.insert(s);
                         }
                         self.work.push(Item::Pat(
@@ -1385,6 +1406,22 @@ impl<'a> Walker<'a> {
                 && self.a.scope(fs).kind == (ScopeKind::Function { arrow: false })
             {
                 self.mark(fs, "arguments");
+            }
+        }
+        // A function's own `var arguments` is its arguments object's
+        // binding (section 10.2.11: "arguments" is among the parameter
+        // bindings, so the `var` makes no binding of its own), but for a
+        // function declaration's name, which takes the object's place.
+        for scope in &mut self.a.scopes {
+            if scope.kind != (ScopeKind::Function { arrow: false }) {
+                continue;
+            }
+            if let Some(&i) = scope.names.get("arguments")
+                && let Some(b) = scope.bindings.get_mut(i as usize)
+                && b.kind == BindingKind::Var
+                && b.func.is_none()
+            {
+                b.kind = BindingKind::Arguments;
             }
         }
         for s in std::mem::take(&mut self.evals) {

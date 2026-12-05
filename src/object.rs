@@ -1193,7 +1193,9 @@ impl Heap {
             return false;
         }
         let new = n as u32;
-        if new != old && !writable {
+        // A non-writable length stays so, at its value (step 12 to 14 and
+        // ValidateAndApplyPropertyDescriptor).
+        if !writable && (new != old || desc.writable == Some(true)) {
             return false;
         }
         // Down from the highest element present, never one index at a

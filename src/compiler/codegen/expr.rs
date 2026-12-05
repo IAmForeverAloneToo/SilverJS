@@ -546,12 +546,20 @@ impl Gen<'_, '_> {
                 }
                 Expr::Call { callee, .. } => {
                     links.push(e);
-                    // `(a.b)()` calls with `a` as this.
+                    // `(a.b)()` calls with `a` as this, and so does
+                    // `(a?.b)()` (its parentheses keep the reference).
                     let inner = self.unparen(*callee);
-                    e = if matches!(self.ast.expr(inner).kind, Expr::Member { .. }) {
-                        inner
-                    } else {
-                        *callee
+                    e = match &self.ast.expr(inner).kind {
+                        Expr::Member { .. } => inner,
+                        Expr::OptionalChain(x)
+                            if matches!(
+                                self.ast.expr(self.unparen(*x)).kind,
+                                Expr::Member { .. }
+                            ) =>
+                        {
+                            inner
+                        }
+                        _ => *callee,
                     };
                 }
                 Expr::OptionalChain(inner) => {
@@ -588,6 +596,8 @@ impl Gen<'_, '_> {
             }
             None => self.expr(e)?,
         }
+        // A `(a?.b)()`'s receiver, kept for its call (that link's index).
+        let mut paren_recv: Option<(usize, u32)> = None;
         let mut i = links.len();
         while i > 0 {
             i -= 1;
@@ -609,6 +619,31 @@ impl Gen<'_, '_> {
                     }
                 }
                 Expr::Member { prop, optional, .. } => {
+                    // `(a?.b)()`: the member is its optional chain's whole,
+                    // that chain the call's callee.
+                    let paren_call = i >= 2
+                        && links.get(i - 1).is_some_and(|c| {
+                            matches!(&self.ast.expr(*c).kind,
+                                Expr::OptionalChain(x) if self.unparen(*x) == link)
+                        })
+                        && links
+                            .get(i - 2)
+                            .is_some_and(|up| match &self.ast.expr(*up).kind {
+                                Expr::Call { callee, .. } => {
+                                    Some(self.unparen(*callee)) == links.get(i - 1).copied()
+                                }
+                                _ => false,
+                            });
+                    if paren_call {
+                        let recv = self.alloc();
+                        self.reg_op(Op::Star, recv);
+                        if *optional && let Some(t) = target {
+                            self.jump(Op::JumpIfNullish, t);
+                        }
+                        self.get(recv, prop, node.span)?;
+                        paren_recv = Some((i - 2, recv));
+                        continue;
+                    }
                     if *optional && let Some(t) = target {
                         self.jump(Op::JumpIfNullish, t);
                     }
@@ -694,8 +729,9 @@ impl Gen<'_, '_> {
                     let Args::Regs(first, n) = list else {
                         let Args::Array(a) = list else { break };
                         let u = self.alloc();
-                        match dynamic_this {
-                            Some((_, recv, _)) if i + 1 == links.len() => {
+                        match (dynamic_this, paren_recv) {
+                            (_, Some((at, recv))) if at == i => self.reg_op(Op::Ldar, recv),
+                            (Some((_, recv, _)), _) if i + 1 == links.len() => {
                                 self.reg_op(Op::Ldar, recv);
                             }
                             _ => self.op(Op::LdaUndefined),
@@ -721,6 +757,18 @@ impl Gen<'_, '_> {
                         self.emit(
                             Op::CallEval,
                             &[i64::from(f), i64::from(first), i64::from(n)],
+                        );
+                    } else if let Some((_, recv)) = paren_recv.filter(|(at, _)| *at == i) {
+                        let ic = self.ic();
+                        self.emit(
+                            Op::Call,
+                            &[
+                                i64::from(f),
+                                i64::from(recv),
+                                i64::from(first),
+                                i64::from(n),
+                                ic,
+                            ],
                         );
                     } else if let Some((_, recv, _)) = dynamic_this
                         && i + 1 == links.len()
@@ -748,6 +796,9 @@ impl Gen<'_, '_> {
                 }
                 _ => {}
             }
+        }
+        if let Some((_, recv)) = paren_recv {
+            self.free(recv);
         }
         if let Some((_, recv, _)) = dynamic_this {
             self.free(recv);
@@ -1434,6 +1485,34 @@ impl Gen<'_, '_> {
         self.pos(span);
         self.reg_op(Op::AsyncYield, mode);
         self.reg_op(Op::Star, recv);
+        // A return sent is awaited before the inner iterator hears of it
+        // (AsyncGeneratorUnwrapYieldResumption, section 27.6.3.7); its
+        // rejection is a throw sent instead.
+        let resumed = self.new_label();
+        self.emit(Op::LdaSmi, &[2]);
+        self.reg_op(Op::TestStrictEq, mode);
+        self.jump(Op::JumpIfFalse, resumed);
+        let context = self.handler_context();
+        let start = self.pc();
+        self.reg_op(Op::Ldar, recv);
+        self.await_acc(at);
+        self.reg_op(Op::Star, recv);
+        let end = self.pc();
+        self.jump(Op::Jump, resumed);
+        let target = self.pc();
+        self.handler(crate::compiler::Handler {
+            start,
+            end,
+            target,
+            context,
+        });
+        self.reg_op(Op::Star, recv);
+        self.emit(Op::LdaSmi, &[1]);
+        self.reg_op(Op::Star, mode);
+        if let Some(r) = context {
+            self.free(r);
+        }
+        self.bind(resumed);
         self.jump(Op::JumpLoop, head);
         // No return method: what was sent, awaited, is returned.
         self.bind(ret_recv);

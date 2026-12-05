@@ -621,6 +621,12 @@ impl Gen<'_, '_> {
         handler: Option<&Catch>,
         finalizer: Option<&[StmtId]>,
     ) -> R {
+        // Its completion value is never empty: undefined if its blocks
+        // give none (UpdateEmpty(C, undefined), section 14.15.3).
+        if let Some(c) = self.completion {
+            self.op(Op::LdaUndefined);
+            self.reg_op(Op::Star, c);
+        }
         let Some(fin) = finalizer else {
             return self.try_catch(id, block, handler);
         };
@@ -666,6 +672,12 @@ impl Gen<'_, '_> {
             self.reg_op(Op::Star, s);
             (c, s)
         });
+        // A finally block that ends abruptly gives its own value, or
+        // undefined (a `break` there with none).
+        if let Some(c) = self.completion {
+            self.op(Op::LdaUndefined);
+            self.reg_op(Op::Star, c);
+        }
         self.block(ScopeKey::Finally(id), fin)?;
         if let Some((c, s)) = saved {
             self.reg_op(Op::Ldar, s);
@@ -720,7 +732,14 @@ impl Gen<'_, '_> {
             self.reg_op(Op::Ldar, exception);
             self.bind_pattern(p, Bind::Init)?;
         }
-        self.stmts(&catch.body)?;
+        if catch
+            .param
+            .is_some_and(|p| !matches!(self.ast.pat(p).kind, crate::ast::Pat::Ident(_)))
+        {
+            self.block(ScopeKey::CatchBody(id), &catch.body)?;
+        } else {
+            self.stmts(&catch.body)?;
+        }
         self.leave_scope(save);
         self.free(exception);
         self.bind(done);
@@ -1038,6 +1057,11 @@ impl Gen<'_, '_> {
             optional: false,
         } = &node.kind
         else {
+            // `for (f() in o)`: the call made, then a ReferenceError (web
+            // compatible, Annex B.3.6), as for `f() = 1`.
+            if matches!(node.kind, crate::ast::Expr::Call { .. }) {
+                self.expr(e)?;
+            }
             self.pos(node.span);
             self.op(Op::ThrowInvalidLhs);
             return Ok(());

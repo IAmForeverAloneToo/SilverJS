@@ -445,6 +445,10 @@ fn to_well_formed(agent: &mut Agent, c: Call) -> Res<Value> {
 fn locale_compare(agent: &mut Agent, c: Call) -> Res<Value> {
     let s = agent.this_units(c.this, "localeCompare")?;
     let that = agent.text_units(agent.arg(c, 0))?;
+    // Canonically equivalent strings compare equal (section 22.1.3.12):
+    // both compared in their normal form (NFC).
+    let s = crate::normalize::normalize(&s, crate::normalize::Form::Nfc);
+    let that = crate::normalize::normalize(&that, crate::normalize::Form::Nfc);
     let a: Vec<char> = char::decode_utf16(s)
         .map(|r| r.unwrap_or('\u{fffd}'))
         .collect();

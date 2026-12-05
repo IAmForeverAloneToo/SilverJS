@@ -477,6 +477,11 @@ impl Agent {
             configurable: Some(true),
             ..Descriptor::default()
         };
+        // CreateDataPropertyOrThrow: a proxy's own [[DefineOwnProperty]]
+        // (its trap) defines it.
+        if self.is_proxy(o) {
+            return self.define_or_throw(obj, k, desc);
+        }
         if !self.heap.define_own_property(o, k, desc) {
             let text = self.key_display(k);
             let message = if self.heap.objects.get(o).is_some_and(|c| !c.is_extensible()) {

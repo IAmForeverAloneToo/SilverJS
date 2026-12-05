@@ -1621,13 +1621,23 @@ fn with(agent: &mut Agent, c: Call) -> Res<Value> {
     }
     let actual = actual as usize;
     let a = agent.view_same_type(o, len)?;
+    let big = agent.elem_of(o).is_bigint();
     for k in 0..len {
         let x = if k == actual {
             Some(n)
         } else {
             agent.heap.view_get(o, k)
         };
-        agent.heap.view_set(a, k, x.unwrap_or(Elt::Num(f64::NAN)));
+        // An element past a shrunk end reads as undefined: NaN stored, or
+        // for BigInts a TypeError (ToBigInt(undefined)).
+        let x = match x {
+            Some(x) => x,
+            None if big => {
+                return Err(agent.type_error("Cannot convert undefined to a BigInt"));
+            }
+            None => Elt::Num(f64::NAN),
+        };
+        agent.heap.view_set(a, k, x);
     }
     Ok(object(a))
 }

@@ -249,7 +249,8 @@ impl Agent {
             if sync.is_undefined() {
                 return Err(self.throw_error(crate::interp::ErrorType::TypeError, message));
             }
-            let (i, n) = self.get_iterator_or(v, || message)?;
+            // The method got once, then called (GetIteratorFromMethod).
+            let (i, n) = self.iterator_from_method(v, sync)?;
             return self.async_from_sync_iterator(i, n);
         }
         let iterator = self.call_value(method, v, &[])?;

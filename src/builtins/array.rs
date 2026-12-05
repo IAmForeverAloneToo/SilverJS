@@ -123,7 +123,7 @@ impl Agent {
         let mut c = self.get_value(original, key)?;
         // Another realm's `Array` makes this realm's arrays.
         if self.is_constructor_value(c) {
-            let realm = self.function_realm(c);
+            let realm = self.function_realm(c)?;
             if realm != self.vm.current
                 && self
                     .vm
