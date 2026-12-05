@@ -288,6 +288,15 @@ impl<'a> Scope<'a> {
         Ok(String::from_utf16_lossy(&units))
     }
 
+    /// ToNumber (ECMA-262 section 7.1.4): an object's `valueOf` or
+    /// `toString` may run, and what it throws comes back.
+    pub fn to_number(&mut self, v: Local<'_>) -> JsResult<'a, f64> {
+        self.realm_ready()?;
+        let v = self.value_of(v);
+        let r = self.agent_mut().number(v);
+        self.lift(r)
+    }
+
     /// DetachArrayBuffer (ECMA-262 section 25.1.3.5): `buffer`'s bytes
     /// let go and its views out of bounds, as a host detaches a buffer it
     /// transfers; false when `buffer` is no `ArrayBuffer`.

@@ -485,6 +485,36 @@ impl<'a> Scope<'a> {
         self.local(Value::number(n))
     }
 
+    /// `true` or `false`.
+    pub fn boolean(&mut self, b: bool) -> Local<'a> {
+        self.local(if b { Value::TRUE } else { Value::FALSE })
+    }
+
+    /// `null`.
+    pub fn null(&mut self) -> Local<'a> {
+        self.local(Value::NULL)
+    }
+
+    /// The boolean a local holds, if it holds one.
+    pub fn as_bool(&self, local: Local<'_>) -> Option<bool> {
+        self.value(local).as_bool()
+    }
+
+    /// Whether a local holds `null`.
+    pub fn is_null(&self, local: Local<'_>) -> bool {
+        self.value(local).is_null()
+    }
+
+    /// Whether a local holds `undefined`.
+    pub fn is_undefined(&self, local: Local<'_>) -> bool {
+        self.value(local).is_undefined()
+    }
+
+    /// ToBoolean (ECMA-262 section 7.1.2), which runs no script.
+    pub fn to_boolean(&self, local: Local<'_>) -> bool {
+        self.agent.to_boolean(self.value(local))
+    }
+
     /// The number a local holds, if it holds one.
     pub fn as_number(&self, local: Local<'_>) -> Option<f64> {
         self.value(local).as_number()

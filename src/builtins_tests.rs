@@ -1023,6 +1023,58 @@ fn legacy_caller_answers_null_for_sloppy_functions_and_throws_for_strict() {
 }
 
 #[test]
+fn the_embedder_makes_and_reads_booleans_null_and_their_conversions() {
+    // What Silver's natives answer with (J5.2): about 360 of them.
+    let mut agent = Agent::new(AgentOptions::default());
+    agent.scope(|scope| {
+        let Ok(global) = scope.global_object() else {
+            panic!("no global object");
+        };
+        let f = scope
+            .native_function("kinds", 1, |scope, _, args| {
+                let a = args.first().copied().unwrap_or_else(|| scope.undefined());
+                let truthy = scope.to_boolean(a);
+                let n = scope.to_number(a)?;
+                let parts = [
+                    scope.as_bool(a).map_or("-".to_owned(), |b| b.to_string()),
+                    scope.is_null(a).to_string(),
+                    scope.is_undefined(a).to_string(),
+                    truthy.to_string(),
+                    n.to_string(),
+                ];
+                if parts[0] == "-" && n == 7.0 {
+                    return Ok(scope.null());
+                }
+                scope
+                    .string(&parts.join(" "))
+                    .map_err(|_| Thrown::Terminated)
+            })
+            .unwrap_or_else(|_| panic!("native_function"));
+        let key = scope.key("kinds");
+        assert!(scope.define_property(global, key, crate::agent::PropertyDescriptor::data(f)));
+        let t = scope.boolean(true);
+        let key = scope.key("yes");
+        assert!(scope.define_property(global, key, crate::agent::PropertyDescriptor::data(t)));
+    });
+    assert_eq!(
+        text_in(
+            &mut agent,
+            "[kinds(true), kinds(false), kinds(null), kinds(undefined), kinds('3'), \
+             kinds({ valueOf() { return 7; } }), yes === true].join(' | ')"
+        ),
+        "true false false true 1 | false false false false 0 | - true false false 0 | \
+         - false true false NaN | - false false true 3 |  | true"
+    );
+    assert_eq!(
+        text_in(
+            &mut agent,
+            "try { kinds({ valueOf() { throw new RangeError('v'); } }); } catch (e) { e.message }"
+        ),
+        "v"
+    );
+}
+
+#[test]
 fn the_embedders_natives_run_and_throw_through_the_api() {
     let mut agent = Agent::new(AgentOptions::default());
     agent.scope(|scope| {
