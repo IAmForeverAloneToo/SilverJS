@@ -87,6 +87,8 @@ mod proxy_tests;
 #[cfg(test)]
 mod realm_tests;
 #[cfg(test)]
+mod regexp_generator_tests;
+#[cfg(test)]
 mod regexp_tests;
 #[cfg(test)]
 mod remainder_tests;
