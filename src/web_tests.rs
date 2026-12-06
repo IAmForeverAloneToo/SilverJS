@@ -569,3 +569,34 @@ fn an_uncaught_exception_is_placed_where_it_was_thrown() {
         assert_eq!(scope.thrown_at(other), None);
     });
 }
+
+/// J5.2i: an embedder's bindings run so that their functions' text is
+/// native code's, by each one's own name, as the reference browser shows
+/// a platform function's; a page's own functions keep their source.
+#[test]
+fn a_bindings_functions_read_as_native_code() {
+    let mut agent = web();
+    agent.scope(|scope| {
+        let ran = scope.run_classic_native(
+            "globalThis.made = (function () { \
+               function TextEncoder() {} \
+               class Node { get nodeName() { return 'x'; } } \
+               return { TextEncoder, Node, arrow: () => 1, \
+                 getter: Object.getOwnPropertyDescriptor(Node.prototype, 'nodeName').get }; \
+             })(); 1",
+            "bootstrap",
+        );
+        assert!(matches!(ran, crate::embed::Classic::Value(_)));
+    });
+    assert_eq!(
+        classic(
+            &mut agent,
+            "function own(a) { return a; } \
+             [String(made.TextEncoder), String(made.Node), String(made.arrow), \
+              Function.prototype.toString.call(made.getter), String(own)].join('|')"
+        ),
+        "value function TextEncoder() { [native code] }|function Node() { [native code] }|\
+         function arrow() { [native code] }|function get nodeName() { [native code] }|\
+         function own(a) { return a; }"
+    );
+}

@@ -132,6 +132,7 @@ pub(super) fn generate_with_stats(
             eval: a.scopes.first().is_some_and(|s| s.kind == ScopeKind::Eval),
             stand_ins: program.stand_ins,
             module,
+            native_text: false,
         },
         peak,
     ))

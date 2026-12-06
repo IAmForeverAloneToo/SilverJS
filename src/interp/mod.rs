@@ -241,6 +241,7 @@ impl Default for Vm {
                 eval: false,
                 stand_ins: None,
                 module: None,
+                native_text: false,
             }),
             installs: 0,
             unit_cap: units::MAX_UNITS,

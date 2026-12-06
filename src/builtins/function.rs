@@ -368,6 +368,21 @@ impl Agent {
         Some(match self.callable(f)? {
             Callable::Code { unit, func, .. } => {
                 let code = self.vm.unit(unit).map(|u| std::rc::Rc::clone(&u.code));
+                // An embedder's bindings (J5.2i): native code's text, by the
+                // function's own name (a getter's `get title`).
+                if code.as_ref().is_some_and(|code| code.native_text) {
+                    let name = f
+                        .as_object()
+                        .and_then(|o| self.heap.get_own_property(o, self.realm().name_key))
+                        .and_then(|own| match own {
+                            crate::object::OwnProperty::Data { value, .. } => self
+                                .string_units(value)
+                                .map(|u| String::from_utf16_lossy(&u)),
+                            crate::object::OwnProperty::Accessor { .. } => None,
+                        })
+                        .unwrap_or_default();
+                    return Some(format!("function {name}() {{ [native code] }}"));
+                }
                 code.and_then(|code| {
                     let f = code.functions.get(func as usize)?;
                     code.source

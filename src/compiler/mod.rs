@@ -208,6 +208,9 @@ pub struct CompiledUnit {
     pub stand_ins: Option<u32>,
     /// A module's static record, for the agent to link.
     pub module: Option<ModuleInfo>,
+    /// Its functions' text is native code's, `function name() { [native
+    /// code] }`, its source not shown: an embedder's bindings (J5.2i).
+    pub native_text: bool,
 }
 
 /// A module request: its specifier and its import attributes (key,

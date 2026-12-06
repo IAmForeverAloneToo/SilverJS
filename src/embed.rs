@@ -381,6 +381,19 @@ impl<'a> Scope<'a> {
     /// source that does not parse comes back as its `SyntaxError` and
     /// where in the source the error is (J5.2c).
     pub fn run_classic(&mut self, source: &str, url: &str) -> Classic<'a> {
+        self.run_classic_as(source, url, false)
+    }
+
+    /// Runs `source` as [`Scope::run_classic`] does, its functions' text
+    /// native code's, `function name() { [native code] }` by each one's
+    /// own name, its source not shown (J5.2i): an embedder's bindings,
+    /// whose functions a page sees as the platform's, as in the reference
+    /// browser.
+    pub fn run_classic_native(&mut self, source: &str, url: &str) -> Classic<'a> {
+        self.run_classic_as(source, url, true)
+    }
+
+    fn run_classic_as(&mut self, source: &str, url: &str, native_text: bool) -> Classic<'a> {
         if let Err(t) = self.realm_ready() {
             return match t {
                 Thrown::Value(e) => Classic::Threw(e),
@@ -388,7 +401,10 @@ impl<'a> Scope<'a> {
             };
         }
         let unit = match crate::compiler::compile(source, crate::parser::Goal::Script) {
-            Ok(unit) => unit,
+            Ok(mut unit) => {
+                unit.native_text = native_text;
+                unit
+            }
             Err(e) => {
                 let (message, start) = match e {
                     crate::compiler::CompileError::Syntax(s) => (s.message, s.start),
