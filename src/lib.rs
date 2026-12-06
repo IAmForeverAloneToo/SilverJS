@@ -101,6 +101,7 @@ mod using_tests;
 #[cfg(test)]
 mod web_tests;
 
+pub use buffer::ExternalStore;
 pub use embed::{
     Classic, ErrorKind, HostFn, ImportHook, ImportId, ImportMetaHook, ImportRequest, JsResult,
     ModuleRequest, PromiseState, RealmId, RejectionHook, RejectionOperation, Stack, Thrown,

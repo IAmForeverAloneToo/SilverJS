@@ -455,7 +455,9 @@ impl<'a> Scope<'a> {
 
     /// DetachArrayBuffer (ECMA-262 section 25.1.3.5): `buffer`'s bytes
     /// let go and its views out of bounds, as a host detaches a buffer it
-    /// transfers; false when `buffer` is no `ArrayBuffer`.
+    /// transfers; false when `buffer` is no `ArrayBuffer`, or is one over
+    /// an embedder's store, which its detach key keeps from a host's
+    /// transfer.
     pub fn detach_array_buffer(&mut self, buffer: Local<'_>) -> bool {
         let Some(o) = self.value_of(buffer).as_object() else {
             return false;
@@ -466,10 +468,10 @@ impl<'a> Scope<'a> {
             .get(o)
             .is_some_and(|c| c.kind() == crate::object::ObjectKind::ArrayBuffer);
         is_buffer
+            && !heap.buffer(o).is_some_and(|b| b.is_external())
             && heap
                 .with_buffer(o, |b| {
-                    b.bytes = Vec::new();
-                    b.detached = true;
+                    b.detach();
                 })
                 .is_some()
     }
@@ -482,6 +484,47 @@ impl<'a> Scope<'a> {
         let r = self.agent_mut().adopt_buffer(bytes);
         let v = self.lift(r)?;
         Ok(self.local_of(v))
+    }
+
+    /// An `ArrayBuffer` over the first `len` bytes of an embedder's
+    /// `store` (J5.6a), read and written where they are, never copied: a
+    /// WebAssembly memory's `buffer`. It is of fixed length, and a script
+    /// cannot detach it (its `transfer` throws, as a wasm memory's does);
+    /// [`Scope::detach_external_array_buffer`] does, as `grow` must.
+    /// Past `new ArrayBuffer`'s limit, a RangeError is thrown.
+    pub fn array_buffer_external(
+        &mut self,
+        store: std::rc::Rc<dyn crate::ExternalStore>,
+        len: usize,
+    ) -> JsResult<'a, Local<'a>> {
+        self.realm_ready()?;
+        let r = self.agent_mut().external_buffer(store, len);
+        let v = self.lift(r)?;
+        Ok(self.local_of(v))
+    }
+
+    /// Whether `buffer` is an `ArrayBuffer` over an embedder's store (and
+    /// not detached), which a host's transfer must refuse.
+    pub fn is_external_array_buffer(&self, buffer: Local<'_>) -> bool {
+        let Some(o) = self.value_of(buffer).as_object() else {
+            return false;
+        };
+        self.agent_ref()
+            .heap
+            .buffer(o)
+            .is_some_and(|b| b.is_external() && !b.detached)
+    }
+
+    /// Detaches an `ArrayBuffer` over an embedder's store (J5.6a), its
+    /// views out of bounds and the store let go, as WebAssembly's `grow`
+    /// detaches a memory's old buffer; false for any other value.
+    pub fn detach_external_array_buffer(&mut self, buffer: Local<'_>) -> bool {
+        let Some(o) = self.value_of(buffer).as_object() else {
+            return false;
+        };
+        let heap = &mut self.agent_mut().heap;
+        heap.buffer(o).is_some_and(|b| b.is_external())
+            && heap.with_buffer(o, |b| b.detach()).is_some()
     }
 
     /// `f` given the bytes of `buffer` (an `ArrayBuffer` or a
@@ -501,7 +544,7 @@ impl<'a> Scope<'a> {
         ) {
             return None;
         }
-        heap.with_buffer(o, |b| (!b.detached).then(|| f(&mut b.bytes)))
+        heap.with_buffer(o, |b| if b.detached { None } else { b.write(f) })
             .flatten()
     }
 

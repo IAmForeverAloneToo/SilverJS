@@ -131,9 +131,7 @@ impl Trace for InternalCell {
             InternalCell::ForIn(f) => (f.keys.capacity() + f.sources.capacity()) * 8,
             InternalCell::Stack(s) => s.frames.capacity() * std::mem::size_of::<StackFrame>(),
             InternalCell::Table(t) => std::mem::size_of::<crate::table::Table>() + t.extra_bytes(),
-            InternalCell::Buffer(b) => {
-                std::mem::size_of::<crate::buffer::Buffer>() + b.bytes.capacity()
-            }
+            InternalCell::Buffer(b) => std::mem::size_of::<crate::buffer::Buffer>() + b.capacity(),
             // Its size alone: its lists are filled after it is made, and
             // what a cell counts may not change while it lives.
             InternalCell::Module(_) => std::mem::size_of::<crate::interp::modules::ModuleRecord>(),

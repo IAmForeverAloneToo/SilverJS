@@ -1135,6 +1135,152 @@ fn the_embedder_hands_over_bytes_and_reads_them_in_place() {
     });
 }
 
+/// An embedder's bytes, as a wasm memory's store keeps them: shared
+/// with the test, and declining to lend them while `busy`.
+struct Store {
+    bytes: std::cell::RefCell<Vec<u8>>,
+    busy: std::cell::Cell<bool>,
+}
+
+impl crate::ExternalStore for Store {
+    fn lend(&self, f: &mut dyn FnMut(&mut [u8])) {
+        if !self.busy.get() {
+            f(&mut self.bytes.borrow_mut());
+        }
+    }
+}
+
+/// Sets global `name` to `v`.
+fn set_global(scope: &mut Scope<'_>, name: &str, v: crate::agent::Local<'_>) {
+    let Ok(global) = scope.global_object() else {
+        panic!("no global object");
+    };
+    let key = scope.key(name);
+    assert!(scope.define_property(global, key, crate::agent::PropertyDescriptor::data(v)));
+}
+
+/// Global `name`.
+fn get_global<'s>(scope: &mut Scope<'s>, name: &str) -> crate::agent::Local<'s> {
+    let Ok(global) = scope.global_object() else {
+        panic!("no global object");
+    };
+    let key = scope.key(name);
+    scope
+        .get_property(global, key)
+        .unwrap_or_else(|_| panic!("{name}"))
+}
+
+#[test]
+fn an_embedders_store_is_read_and_written_in_place() {
+    // J5.6a: an ArrayBuffer over an embedder's store (a wasm memory's):
+    // typed arrays and DataViews read and write its bytes where they
+    // are, as far as the buffer's length, which is fixed.
+    let store = std::rc::Rc::new(Store {
+        bytes: std::cell::RefCell::new(vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]),
+        busy: std::cell::Cell::new(false),
+    });
+    let mut agent = Agent::new(AgentOptions::default());
+    let given: std::rc::Rc<dyn crate::ExternalStore> = store.clone();
+    agent.scope(|scope| {
+        let b = scope
+            .array_buffer_external(given, 8)
+            .unwrap_or_else(|_| panic!("array_buffer_external"));
+        assert!(scope.is_external_array_buffer(b));
+        set_global(scope, "b", b);
+    });
+    assert_eq!(
+        text_in(
+            &mut agent,
+            "var u = new Uint8Array(b); u[0] = 99; u[9] = 5; \
+             var d = new DataView(b, 4); d.setUint16(0, 0x0102); \
+             new Uint8Array(b, 6).set([70, 80]); u.copyWithin(1, 6, 8); \
+             [b.byteLength, b.resizable, b.maxByteLength, b.detached, u.length, \
+              u.join(), d.getUint8(2), new Uint8Array(b.slice(2, 4)).join(), \
+              b instanceof ArrayBuffer, Object.prototype.toString.call(b)].join(' ')"
+        ),
+        "8 false 8 false 8 99,70,80,4,1,2,70,80 70 80,4 true [object ArrayBuffer]"
+    );
+    // The store's bytes are the buffer's, past its length untouched.
+    assert_eq!(*store.bytes.borrow(), [99, 70, 80, 4, 1, 2, 70, 80, 9, 10]);
+    store.bytes.borrow_mut()[3] = 44;
+    assert_eq!(text_in(&mut agent, "u[3]"), "44");
+    // A store that cannot lend its bytes now: nothing read, nothing written.
+    store.busy.set(true);
+    assert_eq!(text_in(&mut agent, "u[3] = 1; String(u[3])"), "undefined");
+    store.busy.set(false);
+    assert_eq!(text_in(&mut agent, "u[3]"), "44");
+    // A script cannot detach it, nor can a host's transfer: as the
+    // reference browser refuses a wasm memory's (the j56a probe).
+    assert_eq!(
+        text_in(
+            &mut agent,
+            "var t = []; for (var f of ['transfer', 'transferToFixedLength']) \
+             { try { b[f](); t.push('no'); } catch (e) { t.push(e.name + ': ' + e.message); } } \
+             try { b.resize(4); } catch (e) { t.push(e.name); } \
+             t.concat([b.detached, b.byteLength]).join(' | ')"
+        ),
+        "TypeError: ArrayBuffer is not detachable and could not be cloned. | \
+         TypeError: ArrayBuffer is not detachable and could not be cloned. | \
+         TypeError | false | 8"
+    );
+    agent.scope(|scope| {
+        let b = get_global(scope, "b");
+        assert!(!scope.detach_array_buffer(b));
+        assert_eq!(
+            scope.with_array_buffer_bytes(b, |bytes| bytes.len()),
+            Some(8)
+        );
+    });
+    // The embedder detaches it, as `grow` does: the store let go.
+    assert_eq!(std::rc::Rc::strong_count(&store), 2);
+    agent.scope(|scope| {
+        let b = get_global(scope, "b");
+        assert!(scope.detach_external_array_buffer(b));
+        assert!(!scope.is_external_array_buffer(b));
+        let u = get_global(scope, "u");
+        assert!(!scope.detach_external_array_buffer(u));
+    });
+    assert_eq!(std::rc::Rc::strong_count(&store), 1);
+    assert_eq!(
+        text_in(
+            &mut agent,
+            "[b.detached, b.byteLength, u.length, String(u[0])].join(' ')"
+        ),
+        "true 0 0 undefined"
+    );
+    assert_eq!(*store.bytes.borrow(), [99, 70, 80, 44, 1, 2, 70, 80, 9, 10]);
+}
+
+#[test]
+fn an_embedders_store_goes_with_its_buffer() {
+    // A collected buffer lets its store go, and an ordinary buffer is not
+    // an embedder's.
+    let store = std::rc::Rc::new(Store {
+        bytes: std::cell::RefCell::new(vec![0; 16]),
+        busy: std::cell::Cell::new(false),
+    });
+    let mut agent = Agent::new(AgentOptions::default());
+    let given: std::rc::Rc<dyn crate::ExternalStore> = store.clone();
+    agent.scope(|scope| {
+        let b = scope
+            .array_buffer_external(given, 16)
+            .unwrap_or_else(|_| panic!("array_buffer_external"));
+        set_global(scope, "b", b);
+        let own = scope
+            .array_buffer_from(vec![1])
+            .unwrap_or_else(|_| panic!("array_buffer_from"));
+        assert!(!scope.is_external_array_buffer(own));
+        assert!(!scope.detach_external_array_buffer(own));
+        assert!(scope.detach_array_buffer(own));
+    });
+    assert_eq!(std::rc::Rc::strong_count(&store), 2);
+    assert_eq!(text_in(&mut agent, "b = null; 'gone'"), "gone");
+    // Swept lazily: dropped by the next collection at the latest.
+    agent.collect();
+    agent.collect();
+    assert_eq!(std::rc::Rc::strong_count(&store), 1);
+}
+
 #[test]
 fn the_embedders_natives_run_and_throw_through_the_api() {
     let mut agent = Agent::new(AgentOptions::default());

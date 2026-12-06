@@ -144,7 +144,7 @@ impl Agent {
             && v.is_some_and(|v| {
                 self.heap
                     .buffer(v.buffer)
-                    .is_some_and(|b| at + v.elem.size() <= b.bytes.len())
+                    .is_some_and(|b| at + v.elem.size() <= b.len())
             });
         match v {
             Some(v) if fits => Ok((v.buffer, v.elem)),

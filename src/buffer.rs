@@ -8,19 +8,150 @@
 //! behaviour (section 10.4.5) is the heap's here, for the keys that are
 //! canonical numeric strings; what needs script (converting an object
 //! written to an element) the agent does.
+//!
+//! An `ArrayBuffer`'s bytes are SilverJS's own or an embedder's
+//! [`ExternalStore`] (J5.6a): a wasm memory's, which typed arrays read
+//! and write in place, lent for each access.
+
+use std::rc::Rc;
 
 use crate::heap::{Heap, InternalCell};
 use crate::object::ObjectKind;
 use crate::string::PropertyKey;
 use crate::value::{RefKind, Value};
 
+/// Bytes an embedder keeps for an `ArrayBuffer` (J5.6a), such as a
+/// WebAssembly memory's: the buffer reads and writes them where they
+/// are, lent for each access, never copied. The buffer's length is fixed
+/// when it is made; the embedder detaches it when its bytes move or
+/// grow, as WebAssembly's `grow` does, and a script cannot detach it.
+pub trait ExternalStore {
+    /// Lends the bytes to `f`, to read or write, while no script runs.
+    /// A store that cannot lend them now (its owner busy with them) does
+    /// not call `f`: the access reads nothing and writes nothing, as for
+    /// bytes out of bounds.
+    fn lend(&self, f: &mut dyn FnMut(&mut [u8]));
+}
+
+/// Where a buffer's bytes are.
+#[derive(Clone)]
+enum Data {
+    Own(Vec<u8>),
+    /// An embedder's, of this many bytes from their start.
+    External(Rc<dyn ExternalStore>, usize),
+}
+
+impl Default for Data {
+    fn default() -> Self {
+        Data::Own(Vec::new())
+    }
+}
+
 /// An `ArrayBuffer`'s data block, or a `SharedArrayBuffer`'s.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Buffer {
-    pub bytes: Vec<u8>,
+    data: Data,
     /// A resizable buffer's `maxByteLength`.
     pub max: Option<usize>,
     pub detached: bool,
+}
+
+impl std::fmt::Debug for Buffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Buffer")
+            .field("len", &self.len())
+            .field("external", &self.is_external())
+            .field("max", &self.max)
+            .field("detached", &self.detached)
+            .finish()
+    }
+}
+
+impl Buffer {
+    /// A buffer of SilverJS's own over `bytes`.
+    pub(crate) fn own(bytes: Vec<u8>, max: Option<usize>) -> Buffer {
+        Buffer {
+            data: Data::Own(bytes),
+            max,
+            detached: false,
+        }
+    }
+
+    /// A fixed-length buffer over the first `len` bytes of an embedder's
+    /// store.
+    pub(crate) fn external(store: Rc<dyn ExternalStore>, len: usize) -> Buffer {
+        Buffer {
+            data: Data::External(store, len),
+            max: None,
+            detached: false,
+        }
+    }
+
+    /// Its byte length.
+    pub(crate) fn len(&self) -> usize {
+        match &self.data {
+            Data::Own(bytes) => bytes.len(),
+            Data::External(_, len) => *len,
+        }
+    }
+
+    /// Whether its bytes are an embedder's.
+    pub(crate) fn is_external(&self) -> bool {
+        matches!(self.data, Data::External(..))
+    }
+
+    /// The bytes of SilverJS's own it holds, which the heap counts.
+    pub(crate) fn capacity(&self) -> usize {
+        match &self.data {
+            Data::Own(bytes) => bytes.capacity(),
+            Data::External(..) => 0,
+        }
+    }
+
+    /// `f` given its bytes to read; `None` when an embedder's store did
+    /// not lend them.
+    pub(crate) fn read<R>(&self, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        match &self.data {
+            Data::Own(bytes) => Some(f(bytes)),
+            Data::External(store, len) => lent(store.as_ref(), *len, |b| f(b)),
+        }
+    }
+
+    /// `f` given its bytes to write; `None` when an embedder's store did
+    /// not lend them.
+    pub(crate) fn write<R>(&mut self, f: impl FnOnce(&mut [u8]) -> R) -> Option<R> {
+        match &mut self.data {
+            Data::Own(bytes) => Some(f(bytes)),
+            Data::External(store, len) => lent(store.as_ref(), *len, f),
+        }
+    }
+
+    /// Its bytes as SilverJS's own, to resize; `None` for an embedder's.
+    pub(crate) fn own_bytes(&mut self) -> Option<&mut Vec<u8>> {
+        match &mut self.data {
+            Data::Own(bytes) => Some(bytes),
+            Data::External(..) => None,
+        }
+    }
+
+    /// DetachArrayBuffer's last steps (section 25.1.3.5): its bytes let
+    /// go, an embedder's store with them.
+    pub(crate) fn detach(&mut self) {
+        self.data = Data::default();
+        self.detached = true;
+    }
+}
+
+/// `f` given the first `len` bytes `store` lends, if it lends that many.
+fn lent<R>(store: &dyn ExternalStore, len: usize, f: impl FnOnce(&mut [u8]) -> R) -> Option<R> {
+    let mut f = Some(f);
+    let mut out = None;
+    store.lend(&mut |bytes| {
+        if let (Some(f), Some(bytes)) = (f.take(), bytes.get_mut(..len)) {
+            out = Some(f(bytes));
+        }
+    });
+    out
 }
 
 /// A typed array's element type (section 23.2, table 71), in the order
@@ -250,9 +381,9 @@ impl Heap {
         let InternalCell::Buffer(buf) = self.internals.get_mut(i)? else {
             return None;
         };
-        let before = buf.bytes.capacity();
+        let before = buf.capacity();
         let r = f(buf);
-        let after = buf.bytes.capacity();
+        let after = buf.capacity();
         self.internals.update_extra(before, after);
         Some(r)
     }
@@ -280,7 +411,7 @@ impl Heap {
         if buf.detached {
             return None;
         }
-        let size = buf.bytes.len();
+        let size = buf.len();
         match v.length {
             Some(n) => (v.offset + n * v.elem.size() <= size).then_some(n),
             None => (v.offset <= size).then(|| (size - v.offset) / v.elem.size()),
@@ -330,8 +461,8 @@ impl Heap {
         }
         let v = self.view(o)?;
         let at = v.offset + i * v.elem.size();
-        let bytes = self.buffer(v.buffer)?.bytes.get(at..at + v.elem.size())?;
-        Some(v.elem.read(bytes))
+        self.buffer(v.buffer)?
+            .read(|bytes| bytes.get(at..at + v.elem.size()).map(|b| v.elem.read(b)))?
     }
 
     /// Writes `n` to element `i` of typed array `o` if it is a valid
@@ -347,10 +478,12 @@ impl Heap {
             return;
         };
         let at = v.offset + i * v.elem.size();
-        if let Some(buf) = self.buffer_mut(v.buffer)
-            && let Some(bytes) = buf.bytes.get_mut(at..at + v.elem.size())
-        {
-            v.elem.write(bytes, n);
+        if let Some(buf) = self.buffer_mut(v.buffer) {
+            buf.write(|bytes| {
+                if let Some(bytes) = bytes.get_mut(at..at + v.elem.size()) {
+                    v.elem.write(bytes, n);
+                }
+            });
         }
     }
 
@@ -436,8 +569,14 @@ impl Heap {
             return Vec::new();
         }
         self.buffer(v.buffer)
-            .and_then(|buf| buf.bytes.get(v.offset + a * es..v.offset + b * es))
-            .map(<[u8]>::to_vec)
+            .and_then(|buf| {
+                buf.read(|bytes| {
+                    bytes
+                        .get(v.offset + a * es..v.offset + b * es)
+                        .map(<[u8]>::to_vec)
+                })
+            })
+            .flatten()
             .unwrap_or_default()
     }
 
@@ -453,10 +592,12 @@ impl Heap {
         if start >= end {
             return;
         }
-        if let Some(buf) = self.buffer_mut(v.buffer)
-            && let Some(dst) = buf.bytes.get_mut(start..end)
-        {
-            dst.copy_from_slice(bytes.get(..end - start).unwrap_or_default());
+        if let Some(buf) = self.buffer_mut(v.buffer) {
+            buf.write(|all| {
+                if let Some(dst) = all.get_mut(start..end) {
+                    dst.copy_from_slice(bytes.get(..end - start).unwrap_or_default());
+                }
+            });
         }
     }
 
@@ -475,25 +616,26 @@ impl Heap {
         let Some(buf) = self.buffer_mut(b) else {
             return;
         };
-        let bytes = &mut buf.bytes;
-        let mut step = |f: usize, t: usize| {
-            if f < limit
-                && t < limit
-                && let Some(&x) = bytes.get(f)
-                && let Some(d) = bytes.get_mut(t)
-            {
-                *d = x;
+        buf.write(|bytes| {
+            let mut step = |f: usize, t: usize| {
+                if f < limit
+                    && t < limit
+                    && let Some(&x) = bytes.get(f)
+                    && let Some(d) = bytes.get_mut(t)
+                {
+                    *d = x;
+                }
+            };
+            if keep && from < to && to < from + count {
+                for i in (0..count).rev() {
+                    step(from + i, to + i);
+                }
+            } else {
+                for i in 0..count {
+                    step(from + i, to + i);
+                }
             }
-        };
-        if keep && from < to && to < from + count {
-            for i in (0..count).rev() {
-                step(from + i, to + i);
-            }
-        } else {
-            for i in 0..count {
-                step(from + i, to + i);
-            }
-        }
+        });
     }
 }
 
@@ -546,7 +688,7 @@ impl Heap {
         if buf.detached {
             return None;
         }
-        let size = buf.bytes.len();
+        let size = buf.len();
         let end = match v.length {
             Some(n) => v.offset.checked_add(n)?,
             None => size,
@@ -556,8 +698,9 @@ impl Heap {
 
     /// `n` bytes of buffer object `b` from `at`, copied out.
     pub(crate) fn buffer_bytes(&self, b: u32, at: usize, n: usize) -> Option<Vec<u8>> {
-        let bytes = self.buffer(b)?.bytes.get(at..at.checked_add(n)?)?;
-        Some(bytes.to_vec())
+        let end = at.checked_add(n)?;
+        self.buffer(b)?
+            .read(|bytes| bytes.get(at..end).map(<[u8]>::to_vec))?
     }
 
     /// Writes `bytes` over buffer object `b`'s from `at`, if they fit.
@@ -565,10 +708,12 @@ impl Heap {
         let Some(end) = at.checked_add(bytes.len()) else {
             return;
         };
-        if let Some(buf) = self.buffer_mut(b)
-            && let Some(dst) = buf.bytes.get_mut(at..end)
-        {
-            dst.copy_from_slice(bytes);
+        if let Some(buf) = self.buffer_mut(b) {
+            buf.write(|all| {
+                if let Some(dst) = all.get_mut(at..end) {
+                    dst.copy_from_slice(bytes);
+                }
+            });
         }
     }
 }

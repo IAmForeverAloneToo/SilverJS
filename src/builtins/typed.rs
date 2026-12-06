@@ -162,11 +162,34 @@ impl Agent {
         }
         let proto = self.realm().intrinsics.array_buffer_prototype;
         self.vm.temps.push(proto);
-        let cell = self.alloc_internal(InternalCell::Buffer(Box::new(Buffer {
-            bytes,
-            max: None,
-            detached: false,
-        })));
+        let cell = self.alloc_internal(InternalCell::Buffer(Box::new(Buffer::own(bytes, None))));
+        let made = cell.and_then(|cell| {
+            self.vm.temps.push(cell);
+            let o = self.alloc_object(ObjectCell::with_internal(
+                proto,
+                ObjectKind::ArrayBuffer,
+                vec![cell],
+            ));
+            self.vm.temps.pop();
+            o
+        });
+        self.vm.temps.pop();
+        made
+    }
+
+    /// An `ArrayBuffer` over an embedder's store (J5.6a), of `len` bytes.
+    pub(crate) fn external_buffer(
+        &mut self,
+        store: std::rc::Rc<dyn crate::ExternalStore>,
+        len: usize,
+    ) -> Res<Value> {
+        if len > MAX_BYTES {
+            return Err(self.range_error("Invalid array buffer length"));
+        }
+        let proto = self.realm().intrinsics.array_buffer_prototype;
+        self.vm.temps.push(proto);
+        let cell =
+            self.alloc_internal(InternalCell::Buffer(Box::new(Buffer::external(store, len))));
         let made = cell.and_then(|cell| {
             self.vm.temps.push(cell);
             let o = self.alloc_object(ObjectCell::with_internal(
@@ -198,11 +221,7 @@ impl Agent {
         }
         bytes.resize(len, 0);
         self.vm.temps.push(proto);
-        let cell = self.alloc_internal(InternalCell::Buffer(Box::new(Buffer {
-            bytes,
-            max,
-            detached: false,
-        })));
+        let cell = self.alloc_internal(InternalCell::Buffer(Box::new(Buffer::own(bytes, max))));
         let made = cell.and_then(|cell| {
             self.vm.temps.push(cell);
             let o = self.alloc_object(ObjectCell::with_internal(proto, kind, vec![cell]));
@@ -514,7 +533,7 @@ impl Agent {
         let (size, resizable) = self
             .heap
             .buffer(b)
-            .map_or((0, false), |buf| (buf.bytes.len(), buf.max.is_some()));
+            .map_or((0, false), |buf| (buf.len(), buf.max.is_some()));
         let outside = |agent: &mut Agent| {
             agent.range_error(format!(
                 "Start offset {offset} is outside the bounds of the buffer"
@@ -794,7 +813,7 @@ fn is_view(agent: &mut Agent, c: Call) -> Res<Value> {
 
 fn byte_length(agent: &mut Agent, c: Call) -> Res<Value> {
     let b = agent.this_buffer(c.this, "get ArrayBuffer.prototype.byteLength")?;
-    let n = agent.heap.buffer(b).map_or(0, |b| b.bytes.len());
+    let n = agent.heap.buffer(b).map_or(0, |b| b.len());
     Ok(Value::number(n as f64))
 }
 
@@ -804,7 +823,7 @@ fn max_byte_length(agent: &mut Agent, c: Call) -> Res<Value> {
         if b.detached {
             0
         } else {
-            b.max.unwrap_or(b.bytes.len())
+            b.max.unwrap_or(b.len())
         }
     });
     Ok(Value::number(n as f64))
@@ -829,7 +848,7 @@ fn slice_buffer(agent: &mut Agent, c: Call) -> Res<Value> {
     if agent.is_detached(b) {
         return Err(agent.detached_error(M));
     }
-    let len = agent.heap.buffer(b).map_or(0, |b| b.bytes.len()) as f64;
+    let len = agent.heap.buffer(b).map_or(0, |b| b.len()) as f64;
     let first = agent.relative(agent.arg(c, 0), len, 0.0)?;
     let last = agent.relative(agent.arg(c, 1), len, len)?;
     let new_len = (last - first).max(0.0);
@@ -851,7 +870,7 @@ fn slice_buffer(agent: &mut Agent, c: Call) -> Res<Value> {
     if n == b {
         return Err(agent.type_error("ArrayBuffer subclass returned this from species constructor"));
     }
-    if agent.heap.buffer(n).map_or(0, |b| b.bytes.len()) < new_len as usize {
+    if agent.heap.buffer(n).map_or(0, |b| b.len()) < new_len as usize {
         return Err(agent
             .type_error("Derived ArrayBuffer constructor created a buffer which was too small"));
     }
@@ -859,17 +878,20 @@ fn slice_buffer(agent: &mut Agent, c: Call) -> Res<Value> {
         return Err(agent.detached_error(M));
     }
     let (first, new_len) = (first as usize, new_len as usize);
-    let bytes: Vec<u8> = agent.heap.buffer(b).map_or_else(Vec::new, |buf| {
-        let end = (first + new_len).min(buf.bytes.len());
-        buf.bytes
-            .get(first.min(end)..end)
-            .unwrap_or_default()
-            .to_vec()
-    });
+    let bytes: Vec<u8> = agent
+        .heap
+        .buffer(b)
+        .and_then(|buf| {
+            let end = (first + new_len).min(buf.len());
+            buf.read(|all| all.get(first.min(end)..end).unwrap_or_default().to_vec())
+        })
+        .unwrap_or_default();
     agent.heap.with_buffer(n, |buf| {
-        if let Some(dst) = buf.bytes.get_mut(..bytes.len()) {
-            dst.copy_from_slice(&bytes);
-        }
+        buf.write(|all| {
+            if let Some(dst) = all.get_mut(..bytes.len()) {
+                dst.copy_from_slice(&bytes);
+            }
+        })
     });
     Ok(new)
 }
@@ -888,13 +910,15 @@ fn resize(agent: &mut Agent, c: Call) -> Res<Value> {
     let Some(new_len) = new_len.filter(|&n| n <= max) else {
         return Err(agent.range_error(format!("{M}: Invalid length parameter")));
     };
-    let old = agent.heap.buffer(b).map_or(0, |b| b.bytes.len());
+    let old = agent.heap.buffer(b).map_or(0, |b| b.len());
     if new_len > old && agent.reserve(new_len - old).is_err() {
         return Err(agent.range_error("Array buffer allocation failed"));
     }
     agent.heap.with_buffer(b, |buf| {
-        buf.bytes.resize(new_len, 0);
-        buf.bytes.shrink_to(new_len.max(buf.bytes.capacity() / 2));
+        if let Some(bytes) = buf.own_bytes() {
+            bytes.resize(new_len, 0);
+            bytes.shrink_to(new_len.max(bytes.capacity() / 2));
+        }
     });
     Ok(Value::UNDEFINED)
 }
@@ -908,9 +932,19 @@ fn transfer_with(agent: &mut Agent, c: Call, preserve: bool) -> Res<Value> {
         "ArrayBuffer.prototype.transferToFixedLength"
     };
     let b = agent.this_buffer(c.this, m)?;
+    // An embedder's store (a wasm memory's) has a detach key of its own:
+    // DetachArrayBuffer throws for it (section 25.1.3.5, step 4), in the
+    // reference browser's words (the j56a probe), the buffer kept.
+    if agent
+        .heap
+        .buffer(b)
+        .is_some_and(|b| b.is_external() && !b.detached)
+    {
+        return Err(agent.type_error("ArrayBuffer is not detachable and could not be cloned."));
+    }
     let arg = agent.arg(c, 0);
     let new_len = if arg.is_undefined() {
-        agent.heap.buffer(b).map_or(0, |b| b.bytes.len())
+        agent.heap.buffer(b).map_or(0, |b| b.len())
     } else {
         match agent.index_value(arg)? {
             Some(n) => n,
@@ -931,7 +965,7 @@ fn transfer_with(agent: &mut Agent, c: Call, preserve: bool) -> Res<Value> {
     if new_len > MAX_BYTES {
         return Err(agent.range_error("Invalid array buffer length"));
     }
-    let old = agent.heap.buffer(b).map_or(0, |b| b.bytes.len());
+    let old = agent.heap.buffer(b).map_or(0, |b| b.len());
     if new_len > old && agent.reserve(new_len - old).is_err() {
         return Err(agent.range_error("Array buffer allocation failed"));
     }
@@ -940,13 +974,16 @@ fn transfer_with(agent: &mut Agent, c: Call, preserve: bool) -> Res<Value> {
     let mut bytes = agent
         .heap
         .with_buffer(b, |buf| {
-            buf.detached = true;
-            std::mem::take(&mut buf.bytes)
+            let bytes = buf.own_bytes().map(std::mem::take).unwrap_or_default();
+            buf.detach();
+            bytes
         })
         .unwrap_or_default();
     bytes.resize(new_len, 0);
     if let Some(n) = new.as_object() {
-        agent.heap.with_buffer(n, |buf| buf.bytes = bytes);
+        agent
+            .heap
+            .with_buffer(n, |buf| *buf = Buffer::own(bytes, max));
     }
     Ok(new)
 }

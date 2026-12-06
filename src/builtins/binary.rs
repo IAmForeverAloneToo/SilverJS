@@ -102,7 +102,7 @@ impl Agent {
     }
 
     fn buffer_len(&self, b: u32) -> usize {
-        self.heap.buffer(b).map_or(0, |b| b.bytes.len())
+        self.heap.buffer(b).map_or(0, |b| b.len())
     }
 
     /// GetViewValue (section 25.3.1.5).
@@ -177,10 +177,7 @@ fn shared_byte_length(agent: &mut Agent, c: Call) -> Res<Value> {
 
 fn shared_max_byte_length(agent: &mut Agent, c: Call) -> Res<Value> {
     let b = agent.this_shared(c.this, "get SharedArrayBuffer.prototype.maxByteLength")?;
-    let n = agent
-        .heap
-        .buffer(b)
-        .map_or(0, |b| b.max.unwrap_or(b.bytes.len()));
+    let n = agent.heap.buffer(b).map_or(0, |b| b.max.unwrap_or(b.len()));
     Ok(Value::number(n as f64))
 }
 
@@ -206,9 +203,11 @@ fn grow(agent: &mut Agent, c: Call) -> Res<Value> {
     if new_len > old && agent.reserve(new_len - old).is_err() {
         return Err(agent.range_error("Array buffer allocation failed"));
     }
-    agent
-        .heap
-        .with_buffer(b, |buf| buf.bytes.resize(new_len, 0));
+    agent.heap.with_buffer(b, |buf| {
+        if let Some(bytes) = buf.own_bytes() {
+            bytes.resize(new_len, 0);
+        }
+    });
     Ok(Value::UNDEFINED)
 }
 
