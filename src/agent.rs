@@ -599,6 +599,25 @@ impl<'a> Scope<'a> {
         self.alloc_string(StringCell::from_str(text))
     }
 
+    /// A BigInt of `n` (J5.6c: a WebAssembly `i64`'s value).
+    pub fn bigint_from_i64(&mut self, n: i64) -> Result<Local<'a>, OutOfMemory> {
+        let b = crate::bigint::BigInt::from_i64(n);
+        self.agent.reserve(64 + b.bytes())?;
+        let (index, _) = self.agent.heap.bigints.alloc(b);
+        Ok(self.local(Value::reference(RefKind::BigInt, index)))
+    }
+
+    /// The value of a BigInt a local holds, if it is one that fits in 64
+    /// signed bits; `None` for any other value.
+    pub fn bigint_to_i64(&self, local: Local<'_>) -> Option<i64> {
+        self.agent.bigint_of(self.value(local))?.to_i64()
+    }
+
+    /// Whether a local holds a BigInt.
+    pub fn is_bigint(&self, local: Local<'_>) -> bool {
+        self.agent.is_bigint(self.value(local))
+    }
+
     /// A string of UTF-16 `units`, lone surrogates and all.
     pub fn string_from_units(&mut self, units: &[u16]) -> Result<Local<'a>, OutOfMemory> {
         self.alloc_string(StringCell::from_units(units))

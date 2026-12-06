@@ -1135,6 +1135,47 @@ fn the_embedder_hands_over_bytes_and_reads_them_in_place() {
     });
 }
 
+#[test]
+fn the_embedder_makes_and_reads_bigints_of_64_bits() {
+    // J5.6c: a WebAssembly `i64` crosses as a BigInt each way.
+    let mut agent = Agent::new(AgentOptions::default());
+    agent.scope(|scope| {
+        for (name, n) in [
+            ("max", i64::MAX),
+            ("min", i64::MIN),
+            ("zero", 0),
+            ("neg", -5),
+        ] {
+            let b = scope
+                .bigint_from_i64(n)
+                .unwrap_or_else(|_| panic!("bigint_from_i64"));
+            assert!(scope.is_bigint(b));
+            assert_eq!(scope.bigint_to_i64(b), Some(n));
+            set_global(scope, name, b);
+        }
+    });
+    assert_eq!(
+        text_in(
+            &mut agent,
+            "var big = 2n ** 63n; var small = -(2n ** 63n) - 1n; \
+             [typeof max, max, min, zero, neg, max === 2n ** 63n - 1n].join(' ')"
+        ),
+        "bigint 9223372036854775807 -9223372036854775808 0 -5 true"
+    );
+    agent.scope(|scope| {
+        for name in ["big", "small"] {
+            let b = get_global(scope, name);
+            assert!(scope.is_bigint(b));
+            assert_eq!(scope.bigint_to_i64(b), None, "{name}");
+        }
+        let n = scope.number(5.0);
+        assert!(!scope.is_bigint(n));
+        assert_eq!(scope.bigint_to_i64(n), None);
+        let b = get_global(scope, "min");
+        assert_eq!(scope.bigint_to_i64(b), Some(i64::MIN));
+    });
+}
+
 /// An embedder's bytes, as a wasm memory's store keeps them: shared
 /// with the test, and declining to lend them while `busy`.
 struct Store {
