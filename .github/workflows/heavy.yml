@@ -9,6 +9,10 @@ name: Heavy
 # its own time. A red run is a red main, fixed first (as ci.yml's).
 # Every action is pinned to a commit hash (the version follows in a
 # comment); the pins are moved by hand. The workflow token can only read.
+# A run waits for the one under way rather than cancelling it (GitHub may
+# fire the nightly hours late, onto a run dispatched meanwhile), and a
+# nightly run whose commit another heavy run already covers, under way or
+# green, ends at its first job (the lead, 2026-12-05).
 
 on:
   workflow_dispatch:
@@ -17,7 +21,7 @@ on:
 
 concurrency:
   group: heavy
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -26,12 +30,45 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  guard:
+    # Whether this run has anything to do: a dispatched one always; a
+    # scheduled one only if no other heavy run of its commit is under way,
+    # waiting or green. Reads the workflow's runs, nothing more.
+    name: guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      skip: ${{ steps.covered.outputs.skip }}
+    steps:
+      - name: Another heavy run of this commit
+        id: covered
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          RUN: ${{ github.run_id }}
+        run: |
+          skip=false
+          if [ "$EVENT" = schedule ]; then
+            others=$(gh api "repos/$REPO/actions/workflows/heavy.yml/runs?head_sha=$SHA&per_page=50" \
+              --jq "[.workflow_runs[] | select(.id != $RUN) |
+                select(.status != \"completed\" or .conclusion == \"success\")] | length")
+            [ "${others:-0}" -gt 0 ] && skip=true
+          fi
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
+          echo "event $EVENT, commit $SHA: skip=$skip"
+
   test262:
     # The checkout is fetched as upstream has it (tools/fetch_test262.sh,
     # no line end conversion): on Windows this is what the CRLF fix is
     # for. A newly failing test fails the job; a newly passing one is
     # listed (the expectations are updated with the next step).
     name: test262 (${{ matrix.os }})
+    needs: guard
+    if: needs.guard.outputs.skip != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -90,6 +127,8 @@ jobs:
     # each target 30 minutes. A job's targets run in turn; every one runs
     # even when one before it failed, and the job fails if any did.
     name: fuzz (${{ matrix.group }})
+    needs: guard
+    if: needs.guard.outputs.skip != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 300
     env:
