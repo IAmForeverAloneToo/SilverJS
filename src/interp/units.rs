@@ -139,7 +139,7 @@ impl Agent {
         self.vm
             .unit_slots
             .get(i)
-            .is_none_or(|u| Rc::ptr_eq(&u.code, &self.vm.dead_code))
+            .is_none_or(|u| std::sync::Arc::ptr_eq(&u.code, &self.vm.dead_code))
     }
 
     /// The installed units nothing refers to, dropped after a collection
@@ -226,7 +226,7 @@ impl Agent {
             return;
         }
         let gone: std::collections::HashSet<u32> = dropped.iter().copied().collect();
-        let dead = Rc::clone(&self.vm.dead_code);
+        let dead = std::sync::Arc::clone(&self.vm.dead_code);
         let mut reusable = Vec::with_capacity(dropped.len());
         for &id in &dropped {
             let index = index_of(id);
@@ -235,7 +235,7 @@ impl Agent {
                 // this one is refused from now on.
                 let generation = slot.generation + 1;
                 *slot = Installed {
-                    code: Rc::clone(&dead),
+                    code: std::sync::Arc::clone(&dead),
                     strings: Vec::new(),
                     keys: Vec::new(),
                     origin: Origin::Script(Rc::from("")),

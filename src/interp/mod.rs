@@ -71,7 +71,9 @@ pub(crate) type Res<T> = Result<T, Abrupt>;
 /// A compiled unit installed in the agent: its string constants made
 /// strings of the heap, and the property keys they name, once.
 pub(crate) struct Installed {
-    pub code: Rc<CompiledUnit>,
+    /// Shared: a unit compiled once may be installed in many agents,
+    /// on any thread ([`crate::Compiled`], J5.7a).
+    pub code: std::sync::Arc<CompiledUnit>,
     pub strings: Vec<Vec<Value>>,
     pub keys: Vec<Vec<Option<PropertyKey>>>,
     /// Where its source came from, for its stack frames.
@@ -84,6 +86,15 @@ pub(crate) struct Installed {
     /// Its slot's generation, in its id's high bits: bumped when the
     /// slot's unit is dropped, so an id kept past that is refused.
     pub generation: u32,
+}
+
+/// What a call needs of the function it pushes a frame of.
+#[derive(Clone, Copy)]
+struct Callee {
+    kind: FunctionKind,
+    strict: bool,
+    param_count: u32,
+    register_count: u32,
 }
 
 /// Where a unit's source came from (its stack frames' locations).
@@ -162,7 +173,7 @@ pub(crate) struct Vm {
     /// The slots of dropped units, reused by the next installs.
     pub free_units: Vec<u32>,
     /// A dropped unit's code, shared by every free slot.
-    pub dead_code: Rc<CompiledUnit>,
+    pub dead_code: std::sync::Arc<CompiledUnit>,
     /// Units installed since the last collection.
     pub installs: usize,
     /// The most units held at once ([`units::MAX_UNITS`]; lower in a
@@ -233,7 +244,7 @@ impl Default for Vm {
             unit_slots: Vec::new(),
             pinned_units: Vec::new(),
             free_units: Vec::new(),
-            dead_code: Rc::new(CompiledUnit {
+            dead_code: std::sync::Arc::new(CompiledUnit {
                 functions: Vec::new(),
                 scopes: Vec::new(),
                 globals: Vec::new(),
@@ -493,14 +504,18 @@ impl Agent {
     }
 
     /// The installed unit `u`'s code.
-    fn unit_code(&self, u: u32) -> Option<Rc<CompiledUnit>> {
-        self.vm.unit(u).map(|i| Rc::clone(&i.code))
+    fn unit_code(&self, u: u32) -> Option<std::sync::Arc<CompiledUnit>> {
+        self.vm.unit(u).map(|i| std::sync::Arc::clone(&i.code))
     }
 
     /// Installs a compiled unit: its strings made, its names interned.
     /// It is pinned until the caller pushes its frame or gives up
     /// ([`Agent::unpin_unit`]): until then nothing else refers to it.
-    pub(crate) fn install(&mut self, unit: CompiledUnit, origin: Origin) -> Res<u32> {
+    pub(crate) fn install(
+        &mut self,
+        unit: impl Into<std::sync::Arc<CompiledUnit>>,
+        origin: Origin,
+    ) -> Res<u32> {
         // Units are not on the heap: enough of them ask for a collection,
         // which drops those nothing refers to.
         // So does a full table, before it is given up on.
@@ -510,9 +525,9 @@ impl Agent {
             self.collect();
         }
         self.vm.installs += 1;
-        let code = Rc::new(unit);
+        let code: std::sync::Arc<CompiledUnit> = unit.into();
         let index = self.unit_slot(Installed {
-            code: Rc::clone(&code),
+            code: std::sync::Arc::clone(&code),
             strings: Vec::new(),
             keys: Vec::new(),
             origin,
@@ -560,7 +575,11 @@ impl Agent {
 
     /// Runs a compiled script in the agent's realm: its global
     /// declarations, then its code.
-    pub(crate) fn run_compiled(&mut self, unit: CompiledUnit, origin: Origin) -> Completion {
+    pub(crate) fn run_compiled(
+        &mut self,
+        unit: impl Into<std::sync::Arc<CompiledUnit>>,
+        origin: Origin,
+    ) -> Completion {
         let result = self.ensure_realm().and_then(|()| {
             let index = self.install(unit, origin)?;
             let pushed = self
@@ -1001,10 +1020,20 @@ impl Agent {
         if self.vm.frames.len() >= MAX_FRAMES {
             return Err(self.throw_error(ErrorType::RangeError, messages::STACK_OVERFLOW));
         }
-        let Some((code, realm)) = self.vm.unit(unit).map(|u| (Rc::clone(&u.code), u.realm)) else {
-            return Err(Abrupt::Throw);
-        };
-        let Some(f) = code.functions.get(func as usize) else {
+        // What the call needs of its function, copied out: no count of
+        // the shared code is taken on a call (J5.7a).
+        let Some((f, realm)) = self.vm.unit(unit).and_then(|u| {
+            let f = u.code.functions.get(func as usize)?;
+            Some((
+                Callee {
+                    kind: f.kind,
+                    strict: f.strict,
+                    param_count: f.param_count,
+                    register_count: f.register_count,
+                },
+                u.realm,
+            ))
+        }) else {
             return Err(Abrupt::Throw);
         };
         if !construct

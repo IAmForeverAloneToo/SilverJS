@@ -367,7 +367,7 @@ impl Agent {
     pub(crate) fn function_source(&self, f: Value) -> Option<String> {
         Some(match self.callable(f)? {
             Callable::Code { unit, func, .. } => {
-                let code = self.vm.unit(unit).map(|u| std::rc::Rc::clone(&u.code));
+                let code = self.vm.unit(unit).map(|u| std::sync::Arc::clone(&u.code));
                 // An embedder's bindings (J5.2i): native code's text, by the
                 // function's own name (a getter's `get title`).
                 if code.as_ref().is_some_and(|code| code.native_text) {

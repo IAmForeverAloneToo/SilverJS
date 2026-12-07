@@ -39,6 +39,67 @@ pub enum Classic<'s> {
     Terminated,
 }
 
+/// A script compiled once, to run in any number of realms of any agents,
+/// on any thread (J5.7a): an embedder's bindings, compiled as it starts
+/// rather than at each realm it makes. Cloning it shares the code.
+#[derive(Clone, Debug)]
+pub struct Compiled(pub(crate) std::sync::Arc<crate::compiler::CompiledUnit>);
+
+/// Why a source did not compile: its `SyntaxError`'s message, and where
+/// in the source the error is, its line and its column in UTF-16 units,
+/// each from 1.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompileFailure {
+    pub message: String,
+    pub line: u32,
+    pub column: u32,
+}
+
+impl Compiled {
+    /// `source` compiled as a classic script.
+    pub fn script(source: &str) -> Result<Compiled, CompileFailure> {
+        Compiled::make(source, false)
+    }
+
+    /// `source` compiled as a classic script whose functions' text is
+    /// native code's, as [`Scope::run_classic_native`] runs one.
+    pub fn native(source: &str) -> Result<Compiled, CompileFailure> {
+        Compiled::make(source, true)
+    }
+
+    fn make(source: &str, native_text: bool) -> Result<Compiled, CompileFailure> {
+        match crate::compiler::compile(source, crate::parser::Goal::Script) {
+            Ok(mut unit) => {
+                unit.native_text = native_text;
+                Ok(Compiled(std::sync::Arc::new(unit)))
+            }
+            Err(e) => {
+                let (message, start) = failure_of(e);
+                let (line, column) = place_of(source, start as usize);
+                Err(CompileFailure {
+                    message,
+                    line,
+                    column,
+                })
+            }
+        }
+    }
+}
+
+/// A compiled script is shared between threads.
+const fn shared<T: Send + Sync>() {}
+const _: () = shared::<Compiled>();
+
+/// A compile error's message and the byte it is at.
+fn failure_of(e: crate::compiler::CompileError) -> (String, u32) {
+    match e {
+        crate::compiler::CompileError::Syntax(s) => (s.message, s.start),
+        other @ crate::compiler::CompileError::Unsupported { start, .. } => {
+            (other.to_string(), start)
+        }
+    }
+}
+
 /// The line and column (from 1; the column in UTF-16 units) of byte
 /// `at` of `source`, its line terminators ECMAScript's.
 fn place_of(source: &str, at: usize) -> (u32, u32) {
@@ -406,12 +467,7 @@ impl<'a> Scope<'a> {
                 unit
             }
             Err(e) => {
-                let (message, start) = match e {
-                    crate::compiler::CompileError::Syntax(s) => (s.message, s.start),
-                    other @ crate::compiler::CompileError::Unsupported { start, .. } => {
-                        (other.to_string(), start)
-                    }
-                };
+                let (message, start) = failure_of(e);
                 let (line, column) = place_of(source, start as usize);
                 let agent = self.agent_mut();
                 let _ = agent.throw_error(ErrorType::SyntaxError, message);
@@ -424,6 +480,27 @@ impl<'a> Scope<'a> {
                 };
             }
         };
+        self.run_unit(std::sync::Arc::new(unit), url)
+    }
+
+    /// Runs `compiled` as a classic script of the current realm, named
+    /// `url`, as [`Scope::run_classic`] runs one (J5.7a): no compiling, the
+    /// code shared with every other realm that runs it.
+    pub fn run_compiled(&mut self, compiled: &Compiled, url: &str) -> Classic<'a> {
+        if let Err(t) = self.realm_ready() {
+            return match t {
+                Thrown::Value(e) => Classic::Threw(e),
+                Thrown::Terminated => Classic::Terminated,
+            };
+        }
+        self.run_unit(std::sync::Arc::clone(&compiled.0), url)
+    }
+
+    fn run_unit(
+        &mut self,
+        unit: std::sync::Arc<crate::compiler::CompiledUnit>,
+        url: &str,
+    ) -> Classic<'a> {
         let agent = self.agent_mut();
         if agent.reentry_refused() {
             let _ = agent.throw_error(

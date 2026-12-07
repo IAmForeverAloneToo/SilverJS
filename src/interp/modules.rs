@@ -159,9 +159,9 @@ impl Agent {
     }
 
     /// A module's static record, from its unit.
-    fn module_info(&self, m: Value) -> Option<std::rc::Rc<CompiledUnit>> {
+    fn module_info(&self, m: Value) -> Option<std::sync::Arc<CompiledUnit>> {
         let unit = self.module(m)?.unit;
-        self.vm.unit(unit).map(|u| std::rc::Rc::clone(&u.code))
+        self.vm.unit(unit).map(|u| std::sync::Arc::clone(&u.code))
     }
 
     fn info_of(code: &CompiledUnit) -> &ModuleInfo {

@@ -1322,6 +1322,96 @@ fn an_embedders_store_goes_with_its_buffer() {
     assert_eq!(std::rc::Rc::strong_count(&store), 1);
 }
 
+/// The text a compiled script ends with, run in a fresh agent.
+fn run_compiled_in_new_agent(compiled: &crate::Compiled) -> String {
+    let mut agent = Agent::new(AgentOptions::default());
+    agent.scope(
+        |scope| match scope.run_compiled(compiled, "https://example.com/bindings.js") {
+            crate::Classic::Value(v) => scope.string_text(v).unwrap_or_default(),
+            crate::Classic::Threw(e) => {
+                format!("threw {}", scope.string_text(e).unwrap_or_default())
+            }
+            crate::Classic::Unparsed { .. } => "unparsed".to_owned(),
+            crate::Classic::Terminated => "terminated".to_owned(),
+        },
+    )
+}
+
+#[test]
+fn a_script_compiled_once_runs_in_many_agents_and_threads() {
+    // J5.7a: an embedder's bindings compiled as it starts, run in each
+    // realm it makes, on any thread, the code shared.
+    let source = "var made = (function f(a, b) { return a + b; }); \
+                  var o = { g() { return made(2, 3); } }; \
+                  [o.g(), typeof made, String(made).length > 0, made.name].join(' ')";
+    let compiled = crate::Compiled::script(source).expect("it compiles");
+    assert_eq!(run_compiled_in_new_agent(&compiled), "5 function true f");
+    assert_eq!(run_compiled_in_new_agent(&compiled), "5 function true f");
+    let elsewhere = compiled.clone();
+    let on_a_thread = std::thread::spawn(move || run_compiled_in_new_agent(&elsewhere))
+        .join()
+        .expect("the thread ends");
+    assert_eq!(on_a_thread, "5 function true f");
+    // The same as compiling it in the agent.
+    let mut agent = Agent::new(AgentOptions::default());
+    let fresh = agent.scope(
+        |scope| match scope.run_classic(source, "https://example.com/x.js") {
+            crate::Classic::Value(v) => scope.string_text(v).unwrap_or_default(),
+            _ => String::new(),
+        },
+    );
+    assert_eq!(fresh, "5 function true f");
+}
+
+#[test]
+fn a_compiled_scripts_code_is_shared_and_let_go() {
+    let compiled =
+        crate::Compiled::native("(function bound() { return 1; })").expect("it compiles");
+    assert_eq!(std::sync::Arc::strong_count(&compiled.0), 1);
+    let mut agent = Agent::new(AgentOptions::default());
+    agent.scope(|scope| {
+        let crate::Classic::Value(f) = scope.run_compiled(&compiled, "https://example.com/b.js")
+        else {
+            panic!("it runs")
+        };
+        set_global(scope, "f", f);
+    });
+    // Installed in the agent: shared, not copied.
+    assert_eq!(std::sync::Arc::strong_count(&compiled.0), 2);
+    // Native text, as run_classic_native's.
+    assert_eq!(
+        text_in(&mut agent, "[String(f), f()].join(' ')"),
+        "function bound() { [native code] } 1"
+    );
+    drop(agent);
+    assert_eq!(std::sync::Arc::strong_count(&compiled.0), 1);
+}
+
+#[test]
+fn a_source_that_does_not_compile_says_why_and_where() {
+    let failed = crate::Compiled::script("var a = 1;\n  let let = 2;").expect_err("it fails");
+    let mut agent = Agent::new(AgentOptions::default());
+    let unparsed = agent.scope(|scope| {
+        match scope.run_classic("var a = 1;\n  let let = 2;", "https://example.com/x.js") {
+            crate::Classic::Unparsed {
+                error,
+                line,
+                column,
+            } => {
+                let key = scope.key("message");
+                let message = scope
+                    .get_property(error, key)
+                    .ok()
+                    .and_then(|m| scope.string_text(m))
+                    .unwrap_or_default();
+                (message, line, column)
+            }
+            _ => panic!("it does not parse"),
+        }
+    });
+    assert_eq!((failed.message, failed.line, failed.column), unparsed);
+}
+
 #[test]
 fn the_embedders_natives_run_and_throw_through_the_api() {
     let mut agent = Agent::new(AgentOptions::default());

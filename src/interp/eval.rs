@@ -294,7 +294,7 @@ impl Agent {
         let code = self
             .vm
             .unit(frame.unit)
-            .map(|u| std::rc::Rc::clone(&u.code));
+            .map(|u| std::sync::Arc::clone(&u.code));
         let Some(caller) = code
             .as_ref()
             .and_then(|c| c.functions.get(frame.func as usize))

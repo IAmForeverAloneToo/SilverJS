@@ -103,8 +103,9 @@ mod web_tests;
 
 pub use buffer::ExternalStore;
 pub use embed::{
-    Classic, ErrorKind, HostFn, ImportHook, ImportId, ImportMetaHook, ImportRequest, JsResult,
-    ModuleRequest, PromiseState, RealmId, RejectionHook, RejectionOperation, Stack, Thrown,
+    Classic, CompileFailure, Compiled, ErrorKind, HostFn, ImportHook, ImportId, ImportMetaHook,
+    ImportRequest, JsResult, ModuleRequest, PromiseState, RealmId, RejectionHook,
+    RejectionOperation, Stack, Thrown,
 };
 pub use heap::HeapStats;
 pub use interp::Interrupt;
