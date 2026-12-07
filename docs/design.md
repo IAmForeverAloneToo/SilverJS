@@ -1091,12 +1091,36 @@ no gate while that session is benching; its next gated push takes it.
   and `test/intl402/Temporal` with Silver's ICU4X hooks, every Temporal
   test of Chrome's shipped behaviour that the reference browser passes
   passing too.
+- **J10. Silver's own WebAssembly engine, after the beta** (the
+  user's ruling on the from-scratch rule, 2026-12-07, by the lead):
+  `wasmi` is replaced as SilverJS replaces QuickJS-ng; graphics, 2D,
+  text and codec libraries stay. It takes `wasmi`'s place behind
+  `js::wasm`, whose table of natives is runtime-neutral from J5.6c
+  (nothing of `wasmi` leaves the module; the backends see the table's
+  values, the run's budget as a trait and a memory's bytes lent in
+  place), so the swap touches that module alone. Scope, drafted: a
+  binary decoder and validator first, then an interpreter (no JIT, as
+  SilverJS's own first tier), its features those Chrome ships, in the
+  order pages use them (the core 2.0 features and those 3.0 features
+  `wasmi` gives now first; SIMD, exceptions, GC and memory64 after);
+  Chrome's limits (a module's size, its functions, locals, a memory's
+  pages, a table's length, call depth) and its words for every
+  CompileError, LinkError and RuntimeError, probed; a call into the
+  store resumable at a script's function, as the bridge's protocol has
+  it; its work charged to the run's budget as `wasmi`'s fuel is; no
+  `unsafe` (section 1.5). The bar: WPT's `wasm/` directories (the JS
+  API, its web API and the serialization tests) at Chrome's pass
+  counts, and the spec testsuite's core `.wast` files run by its own
+  runner; a fuzz target running each generated module on it and on
+  `wasmi` while both exist, every answer the same. No code for it
+  before the beta.
 
 The order, then: J1, J2, J3, J4 in SilverJS alone, J0 slotted in once
 G90 phase 3 closes, then J5 (which needs J0), J6, J7, then J9 and,
 after beta, J8. About 35 to 45 weeks of one session for J1 to J8, J0 a few days.
 Nothing here changes the beta's order: J1 to J7 proceed while the beta
-work does, at a lower priority, and J8 waits for the beta.
+work does, at a lower priority, and J8 waits for the beta, as J10
+does.
 
 ## 4. Not in this note
 
