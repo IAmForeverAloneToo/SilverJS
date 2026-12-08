@@ -85,6 +85,10 @@ pub(crate) struct Installed {
     pub code: std::sync::Arc<CompiledUnit>,
     pub strings: Vec<Vec<Value>>,
     pub keys: Vec<Vec<Option<PropertyKey>>>,
+    /// Each function's `name`, made as its first closure is (J5.7c), the
+    /// one string every closure of it holds: this agent's, as its strings
+    /// are, never the shared code's.
+    pub names: Vec<Value>,
     /// Where its source came from, for its stack frames.
     pub origin: Origin,
     /// The realm it was installed in, its functions' realm.
@@ -355,6 +359,7 @@ impl Vm {
             for s in &u.strings {
                 out.extend_from_slice(s);
             }
+            out.extend_from_slice(&u.names);
         }
         out
     }
@@ -546,6 +551,7 @@ impl Agent {
             code: std::sync::Arc::clone(&code),
             strings: Vec::new(),
             keys: Vec::new(),
+            names: Vec::new(),
             origin,
             lines: std::cell::OnceCell::new(),
             realm: self.vm.current,
@@ -569,6 +575,7 @@ impl Agent {
         if let Some(u) = self.vm.unit_mut(index) {
             u.strings = vec![Vec::new(); code.functions.len()];
             u.keys = vec![Vec::new(); code.functions.len()];
+            u.names = vec![Value::UNDEFINED; code.functions.len()];
         }
         self.fill_function(index, 0, &[])
     }

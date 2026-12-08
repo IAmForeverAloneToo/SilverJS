@@ -238,6 +238,7 @@ impl Agent {
                     code: std::sync::Arc::clone(&dead),
                     strings: Vec::new(),
                     keys: Vec::new(),
+                    names: Vec::new(),
                     origin: Origin::Script(Rc::from("")),
                     lines: std::cell::OnceCell::new(),
                     realm: slot.realm,
@@ -430,5 +431,76 @@ caught + ' | ' + eval('6 * 7') + ' ' + new Function('return 1')()"#,
         assert_eq!(run(&mut agent, "g.next().value"), "from-gen");
         assert_eq!(made(&agent, "never").1, 0);
         assert_eq!(run(&mut agent, "never()"), "never-made");
+    }
+
+    /// J5.7c (the lead's test): every closure of a function holds one
+    /// `name` string, made by its own agent in its own unit: a worker's
+    /// agent and the main one, running the same compiled code on two
+    /// threads (and under gc-stress collecting at every allocation),
+    /// each keep their own, a string of their own heap, never the shared
+    /// code's.
+    #[test]
+    fn a_function_s_name_is_its_agent_s_own() {
+        let source = "function make() { return function named() {}; }
+            var fs = [];
+            for (var i = 0; i < 64; i++) fs.push(make());
+            fs.every(function (f) { return f.name === 'named'; }) + ' ' + fs.length";
+        let compiled = crate::Compiled::script(source).expect("it compiles");
+        // Runs the code in a new agent; what it gave, and the text of each
+        // name the agent's units hold, read from its own heap.
+        let run = |compiled: &crate::Compiled| {
+            let mut agent = Agent::new(AgentOptions::default());
+            let first = agent.scope(|scope| {
+                match scope.run_compiled(compiled, "https://example.com/n.js") {
+                    crate::Classic::Value(v) => scope.to_text(v).unwrap_or_default(),
+                    _ => "failed".to_owned(),
+                }
+            });
+            // No closure holds the name now: the strings made next take
+            // the cells a name the unit did not keep would have left.
+            agent.scope(|scope| {
+                let _ = scope.run_script("fs = null;");
+            });
+            agent.collect();
+            let again = agent.scope(|scope| {
+                match scope.run_script(
+                    "var junk = [];
+                     for (var j = 0; j < 256; j++) junk.push('junk' + j);
+                     make().name + ' ' + make().name",
+                ) {
+                    Ok(Outcome::Value(v)) => scope.to_text(v).unwrap_or_default(),
+                    _ => "failed".to_owned(),
+                }
+            });
+            let text = format!("{first} {again}");
+            agent.collect();
+            let names: Vec<String> = agent
+                .vm
+                .unit_slots
+                .iter()
+                .flat_map(|u| u.names.iter())
+                .filter(|v| !v.is_undefined())
+                .map(|v| {
+                    v.as_string()
+                        .and_then(|s| agent.heap.strings.get(s))
+                        .map_or_else(|| "not a string of this heap".to_owned(), |c| c.to_text())
+                })
+                .collect();
+            (text, names)
+        };
+        let worker = std::thread::scope(|threads| {
+            let worker = threads.spawn(|| run(&compiled));
+            let main = run(&compiled);
+            (main, worker.join().expect("the worker ran"))
+        });
+        let (main, worker) = worker;
+        for (text, names) in [main, worker] {
+            assert_eq!(text, "true 64 named named");
+            assert!(names.iter().any(|n| n == "named"), "{names:?}");
+            assert!(
+                names.iter().all(|n| !n.contains("not a string")),
+                "{names:?}"
+            );
+        }
     }
 }

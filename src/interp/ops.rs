@@ -1469,12 +1469,16 @@ impl Agent {
     /// A closure of function `func` of unit `unit` over `env`, with its
     /// `length`, `name` and, for an ordinary function, `prototype`.
     pub(crate) fn make_closure(&mut self, unit: u32, func: u32, env: Value) -> Res<Value> {
-        let (kind, length, name) = match self
-            .vm
-            .unit(unit)
-            .and_then(|u| u.code.functions.get(func as usize))
-        {
-            Some(f) => (f.kind, f.length, f.name.clone()),
+        let (kind, length, unnamed, made) = match self.vm.unit(unit).and_then(|u| {
+            let f = u.code.functions.get(func as usize)?;
+            let made = u
+                .names
+                .get(func as usize)
+                .copied()
+                .unwrap_or(Value::UNDEFINED);
+            Some((f.kind, f.length, f.name.is_empty(), made))
+        }) {
+            Some(found) => found,
             None => return Err(Abrupt::Throw),
         };
         let generator = kind == FunctionKind::Generator;
@@ -1491,7 +1495,16 @@ impl Agent {
             Callable::Code { unit, func, env },
         ))?;
         self.vm.temps.push(f);
-        let mut result = self.finish_function(f, length, &name, kind == FunctionKind::Normal);
+        let name = if unnamed {
+            Ok(self.realm().strings.empty)
+        } else if !made.is_undefined() {
+            Ok(made)
+        } else {
+            self.unit_function_name(unit, func)
+        };
+        let mut result = name.and_then(|name| {
+            self.finish_function_named(f, length, name, kind == FunctionKind::Normal)
+        });
         let async_generator = kind == FunctionKind::AsyncGenerator;
         if (generator || async_generator) && result.is_ok() {
             // Its `prototype`: what its generators inherit from, writable
@@ -1524,12 +1537,54 @@ impl Agent {
         result.map(|()| f)
     }
 
+    /// The `name` of function `func` of unit `unit`, made the first time
+    /// and kept in the agent's unit (J5.7c): every closure of it holds the
+    /// one string.
+    fn unit_function_name(&mut self, unit: u32, func: u32) -> Res<Value> {
+        let code = self.unit_code(unit).ok_or(Abrupt::Throw)?;
+        let name = code
+            .functions
+            .get(func as usize)
+            .map_or(&[][..], |f| &f.name);
+        let made = self.new_string_units(name)?;
+        if let Some(slot) = self
+            .vm
+            .unit_mut(unit)
+            .and_then(|u| u.names.get_mut(func as usize))
+        {
+            *slot = made;
+        }
+        Ok(made)
+    }
+
     /// A function's own `length`, `name` and maybe `prototype`.
     pub(crate) fn finish_function(
         &mut self,
         f: Value,
         length: u32,
         name: &[u16],
+        with_prototype: bool,
+    ) -> Res<()> {
+        if f.as_object().is_none() {
+            return Ok(());
+        }
+        let n = if name.is_empty() {
+            self.realm().strings.empty
+        } else {
+            self.vm.temps.push(f);
+            let n = self.new_string_units(name);
+            self.vm.temps.pop();
+            n?
+        };
+        self.finish_function_named(f, length, n, with_prototype)
+    }
+
+    /// The same, its `name` the string `n`.
+    pub(crate) fn finish_function_named(
+        &mut self,
+        f: Value,
+        length: u32,
+        n: Value,
         with_prototype: bool,
     ) -> Res<()> {
         let Some(o) = f.as_object() else {
@@ -1541,11 +1596,6 @@ impl Agent {
             length_key,
             hidden_readonly(Value::number(f64::from(length))),
         );
-        let n = if name.is_empty() {
-            self.realm().strings.empty
-        } else {
-            self.new_string_units(name)?
-        };
         self.heap
             .define_own_property(o, name_key, hidden_readonly(n));
         if with_prototype {
