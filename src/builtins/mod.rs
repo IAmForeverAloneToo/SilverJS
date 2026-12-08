@@ -450,10 +450,7 @@ impl Agent {
     /// The key a table's name makes.
     pub(crate) fn name_key(&mut self, name: Name) -> PropertyKey {
         match name {
-            Name::Str(s) => {
-                let units: Vec<u16> = s.encode_utf16().collect();
-                self.heap.atoms.key(&units)
-            }
+            Name::Str(s) => self.heap.atoms.static_key(s),
             Name::Sym(w) => self.well_known_key(w),
         }
     }

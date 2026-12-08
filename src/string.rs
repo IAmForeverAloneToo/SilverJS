@@ -27,6 +27,7 @@
 
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
 
 /// Below this many units a concatenation copies into a flat string: a
@@ -465,7 +466,8 @@ pub enum PropertyKey {
 }
 
 /// The agent's atoms. They are never collected in J2 (an id is
-/// permanent); collecting the ones no key holds is J6's.
+/// permanent); collecting the ones no key holds is J6's, which must then
+/// hold the atoms of `statics` too.
 #[derive(Default)]
 pub(crate) struct Atoms {
     ids: HashMap<Box<[u16]>, Atom>,
@@ -473,9 +475,52 @@ pub(crate) struct Atoms {
     /// What the names take, kept as they are added: read in constant
     /// time.
     bytes: usize,
+    /// The keys of the engine's own names (J5.7c): each `&'static str`
+    /// by its address and length, interned the first time it is asked
+    /// for, a lookup after. A static's address is its own for the
+    /// program's life, so the same address and length are the same text.
+    statics: HashMap<(usize, usize), PropertyKey, BuildHasherDefault<AddrHasher>>,
+}
+
+/// A hasher for a static name's address and length, which are spread
+/// already: a multiply each word, no more.
+#[derive(Default)]
+pub(crate) struct AddrHasher(u64);
+
+impl Hasher for AddrHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
+    }
 }
 
 impl Atoms {
+    /// The key of the engine's own name `name` (J5.7c): as [`Atoms::key`]
+    /// makes it from the name's units, made once.
+    pub(crate) fn static_key(&mut self, name: &'static str) -> PropertyKey {
+        let at = (name.as_ptr() as usize, name.len());
+        if let Some(&key) = self.statics.get(&at) {
+            return key;
+        }
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let key = self.key(&units);
+        self.statics.insert(at, key);
+        key
+    }
+
     pub(crate) fn intern(&mut self, units: &[u16]) -> Atom {
         if let Some(&atom) = self.ids.get(units) {
             return atom;
@@ -578,5 +623,22 @@ mod tests {
             atoms.key(&units("07")),
             PropertyKey::Atom(atoms.intern_str("07"))
         );
+    }
+
+    /// J5.7c: a static name's key is the key its units make, an index
+    /// for an index's digits, the same each time it is asked for; two
+    /// names at one address but of other lengths are two names.
+    #[test]
+    fn a_static_name_keys_as_its_units_do() {
+        let mut atoms = Atoms::default();
+        let text: &'static str = "lengthy";
+        let short = text.get(..6).unwrap_or_default();
+        let long = atoms.static_key(text);
+        assert_eq!(atoms.static_key(short), atoms.key(&units("length")));
+        assert_eq!(long, atoms.key(&units("lengthy")));
+        assert_ne!(long, atoms.static_key(short));
+        assert_eq!(atoms.static_key(text), long);
+        assert_eq!(atoms.static_key("12"), PropertyKey::Index(12));
+        assert_eq!(atoms.static_key("12"), PropertyKey::Index(12));
     }
 }
