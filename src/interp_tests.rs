@@ -542,6 +542,117 @@ fn a_loop_of_continues_is_interrupted() {
 }
 
 #[test]
+fn a_large_generator_frame_resumed_charges_the_budget() {
+    // J5.7b: a generator's registers come back to the stack at each
+    // resume, charged as a frame's are when it starts. A unit read from
+    // bytes whose generator has 640,000 registers and yields at every
+    // step of a loop asks the interrupt hook at every resume (heavy's
+    // fuzzing found one that ran 9,000 resumes of 20,000 in a budget).
+    let mut unit = crate::compiler::compile(
+        "function* g() { while (true) yield 1; } var it = g(), n = 0; while (true) { it.next(); n++; }",
+        crate::parser::Goal::Script,
+    )
+    .expect("it compiles");
+    unit.functions[1].register_count = 640_000;
+    assert!(unit.validate().is_ok());
+    let compiled = crate::embed::Compiled(std::sync::Arc::new(unit));
+    let mut agent = Agent::new(AgentOptions::default());
+    let mut calls = 0;
+    agent.set_interrupt(Some(Box::new(move || {
+        calls += 1;
+        calls > 3
+    })));
+    agent.scope(|scope| {
+        assert!(matches!(
+            scope.run_compiled(&compiled, "https://example.com/g.js"),
+            crate::Classic::Terminated
+        ));
+    });
+    agent.set_interrupt(None);
+    // 10,000 steps a resume: about one resume a call of the hook.
+    let n: u32 = run_in(&mut agent, "n").parse().expect("a count");
+    assert!(n <= 4, "{n} resumes");
+}
+
+/// Runs `source` compiled, its function `func` given `regs` registers,
+/// then its jobs, the interrupt hook ending the run at its fourth call;
+/// the global `n` after.
+fn resumes_in_a_budget(source: &str, func: usize, regs: u32) -> u32 {
+    let mut unit =
+        crate::compiler::compile(source, crate::parser::Goal::Script).expect("it compiles");
+    unit.functions[func].register_count = regs;
+    assert!(unit.validate().is_ok());
+    let compiled = crate::embed::Compiled(std::sync::Arc::new(unit));
+    let mut agent = Agent::new(AgentOptions::default());
+    let mut calls = 0;
+    agent.set_interrupt(Some(Box::new(move || {
+        calls += 1;
+        calls > 3
+    })));
+    agent.scope(|scope| {
+        let _ = scope.run_compiled(&compiled, "https://example.com/a.js");
+        let _ = scope.run_jobs();
+    });
+    agent.set_interrupt(None);
+    run_in(&mut agent, "n").parse().expect("a count")
+}
+
+#[test]
+fn a_large_async_frame_resumed_charges_the_budget() {
+    // J5.7b: an async function's registers come back at each resume
+    // after an await, and an async generator's at each request, charged
+    // as a generator's are (the lead's check of every path that puts a
+    // saved frame back, 2026-12-08). 640,000 registers: 10,000 steps a
+    // resume, about one resume a call of the hook.
+    let awaits = resumes_in_a_budget(
+        "var n = 0; async function f() { while (true) { await null; n++; } } f();",
+        1,
+        640_000,
+    );
+    assert!(awaits <= 4, "{awaits} resumes after an await");
+}
+
+#[test]
+fn a_large_async_generator_frame_resumed_charges_the_budget() {
+    // The same of an async generator's frame, resumed at each request.
+    let requests = resumes_in_a_budget(
+        "var n = 0; async function* g() { while (true) yield 1; }\n\
+         var it = g(); function step() { n++; return it.next().then(step); } step();",
+        1,
+        640_000,
+    );
+    assert!(requests <= 5, "{requests} requests resumed");
+}
+
+#[test]
+fn a_generator_resumed_past_the_stack_throws_and_can_run_again() {
+    // J5.7b: a resume within another's that would pass the stack's bound
+    // throws as a call past it does, the generator left as it was, and
+    // its resume's own frame gone from the stack.
+    let mut unit = crate::compiler::compile(
+        "var b; function* g(x) { if (x) { try { b.next(); } catch (e) { yield e instanceof RangeError; } } yield 'b ran'; }
+         b = g(false); var a = g(true); [a.next().value, b.next().value, new Error().stack.indexOf('next') < 0].join()",
+        crate::parser::Goal::Script,
+    )
+    .expect("it compiles");
+    unit.functions[1].register_count = (crate::interp::MAX_STACK_SLOTS / 2 + 1_000) as u32;
+    assert!(unit.validate().is_ok());
+    let compiled = crate::embed::Compiled(std::sync::Arc::new(unit));
+    let mut agent = Agent::new(AgentOptions::default());
+    let text =
+        agent.scope(
+            |scope| match scope.run_compiled(&compiled, "https://example.com/r.js") {
+                crate::Classic::Value(v) => scope.to_text(v).unwrap_or_default(),
+                crate::Classic::Threw(e) => {
+                    format!("threw {}", scope.to_text(e).unwrap_or_default())
+                }
+                _ => "failed".to_owned(),
+            },
+        );
+    assert_eq!(text, "true,b ran,true");
+}
+
+#[test]
 fn a_large_frame_charges_the_budget() {
     // J5.7b: a frame's registers are filled as it starts, and charged as
     // steps (one for every 64): a function of a unit read from bytes may

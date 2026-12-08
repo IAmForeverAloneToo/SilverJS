@@ -10,7 +10,9 @@
 //! with `{value, done: true}`; a throw out of it completes it too.
 
 use super::messages;
-use super::{Abrupt, ErrorType, Frame, MAX_FRAMES, NativeFrame, Res};
+use super::{
+    Abrupt, ErrorType, Frame, MAX_FRAMES, MAX_STACK_SLOTS, NativeFrame, REGISTERS_PER_STEP, Res,
+};
 use crate::agent::Agent;
 use crate::heap::ObjectCell;
 use crate::object::ObjectKind;
@@ -330,7 +332,14 @@ impl Agent {
             this: g,
             construct: false,
         });
-        self.push_suspended(g, how, sent, entry)?;
+        let frames = self.vm.frames.len();
+        if let Err(e) = self.push_suspended(g, how, sent, entry) {
+            // Not resumed: the resume's own frame goes too.
+            if self.vm.frames.len() == frames {
+                self.vm.natives.pop();
+            }
+            return Err(e);
+        }
         Ok(None)
     }
 
@@ -351,9 +360,16 @@ impl Agent {
         let base_offset = u32::try_from(int(slots.get(BASE))).unwrap_or(0);
         let mode = int(slots.get(MODE));
         let args = self.vm.stack.len();
-        self.vm
-            .stack
-            .extend_from_slice(slots.get(SAVED..).unwrap_or(&[]));
+        let saved = slots.get(SAVED..).unwrap_or(&[]);
+        // Its registers come back as they went, held to the stack's
+        // bound as a frame's are when it starts (J5.7b): a unit read from
+        // bytes may say its frame is as large as the stack, and a resume
+        // within another's could pass the bound.
+        if args.saturating_add(saved.len()) > MAX_STACK_SLOTS {
+            return Err(self.throw_error(ErrorType::RangeError, messages::STACK_OVERFLOW));
+        }
+        let regs = u32::try_from(saved.len()).unwrap_or(u32::MAX);
+        self.vm.stack.extend_from_slice(saved);
         let args32 = u32::try_from(args).unwrap_or(u32::MAX);
         let realm = self.vm.unit(unit).map_or(self.vm.current, |u| u.realm);
         let caller_realm = self.enter_realm(realm);
@@ -394,7 +410,10 @@ impl Agent {
         } else {
             self.vm.acc = Value::UNDEFINED;
         }
-        self.tick()
+        // A step, and one for every 64 registers brought back, as a frame
+        // is charged as it starts: a large frame resumed in a loop asks
+        // the interrupt hook as often as the work it does.
+        self.charge(1 + regs / REGISTERS_PER_STEP)
     }
 
     // Async functions (section 27.7).
