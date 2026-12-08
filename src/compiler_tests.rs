@@ -706,6 +706,37 @@ fn the_validator_bounds_loops_handlers_and_frames() {
 }
 
 #[test]
+fn the_validator_holds_a_callee_s_name_to_the_constants() {
+    // A call's callee looked up by name at run time (`with`) names a
+    // string constant, as every name an instruction reads: the fuzz
+    // target silverjs_bytecode found one past the constants accepted,
+    // its name read as the key 0, once J5.7c's check that a name read is
+    // made was there to fail.
+    let good = unit("with ({ f() { return 1; } }) f();");
+    let code = &good.functions[0].code;
+    let mut pc = 0;
+    let mut at = None;
+    while (pc as usize) < code.len() {
+        let instr = decode(code, pc).expect("an instruction");
+        if instr.op == Op::LdaDynamicCallee {
+            at = Some(pc as usize);
+        }
+        pc += instr.len;
+    }
+    let at = at.expect("a callee looked up by name");
+    let mut u = good.clone();
+    let past = u.functions[0].constants.len() as u8;
+    u.functions[0].code[at + 1] = past;
+    assert_eq!(
+        u.validate(),
+        Err(format!(
+            "function 0: LdaDynamicCallee at {at}: operand 0 is {past}"
+        ))
+    );
+    assert!(good.validate().is_ok());
+}
+
+#[test]
 fn a_unit_comes_back_from_its_bytes_as_it_was() {
     // J5.7b: every field written and read back, of units with constants
     // of each kind, handlers, closures, templates, generators and a

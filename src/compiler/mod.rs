@@ -446,6 +446,7 @@ fn idx_kind(op: Op, i: usize) -> IdxKind {
             | Op::StaDynamic
             | Op::StaDynamicPast
             | Op::DeleteName
+            | Op::LdaDynamicCallee
             | Op::CreateRegExp,
             0,
         )
