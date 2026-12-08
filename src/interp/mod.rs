@@ -559,34 +559,66 @@ impl Agent {
         filled.map(|()| index)
     }
 
-    /// Unit `index`'s strings made and names interned, rooted as they
-    /// are made (an allocation may collect).
+    /// Unit `index` given a list of strings and of names for each of
+    /// its functions, its top level's made now, every other function's
+    /// as its first frame is pushed ([`Agent::fill_function`], J5.7c):
+    /// most of a large unit's functions are never called in a realm.
+    /// Only the making is put off: the unit was checked whole when it was
+    /// compiled or read from bytes.
     fn fill_unit(&mut self, index: u32, code: &CompiledUnit) -> Res<()> {
-        for f in &code.functions {
-            let mut keys = Vec::with_capacity(f.constants.len());
-            if let Some(u) = self.vm.unit_mut(index) {
-                u.strings.push(Vec::with_capacity(f.constants.len()));
-            }
-            for c in &f.constants {
-                let (s, key) = match c {
-                    Constant::String(units) => {
-                        let s = self.new_string_units(units)?;
-                        (s, Some(self.heap.atoms.key(units)))
+        if let Some(u) = self.vm.unit_mut(index) {
+            u.strings = vec![Vec::new(); code.functions.len()];
+            u.keys = vec![Vec::new(); code.functions.len()];
+        }
+        self.fill_function(index, 0, &[])
+    }
+
+    /// Function `func` of unit `index`: its strings made and names
+    /// interned, if they are not yet, rooted as they are made (an
+    /// allocation may collect), as are `held`, the values the caller
+    /// holds meanwhile. A fill an error stopped goes on from where it
+    /// stopped. Filled when its lists are as long as its constants.
+    pub(crate) fn fill_function(&mut self, index: u32, func: u32, held: &[Value]) -> Res<()> {
+        let Some(code) = self.unit_code(index) else {
+            return Ok(());
+        };
+        let Some(f) = code.functions.get(func as usize) else {
+            return Ok(());
+        };
+        let done = self
+            .vm
+            .unit(index)
+            .and_then(|u| u.strings.get(func as usize))
+            .map_or(0, Vec::len);
+        if done >= f.constants.len() {
+            return Ok(());
+        }
+        let base = self.vm.temps.len();
+        self.vm.temps.extend_from_slice(held);
+        let mut made = Ok(());
+        for c in f.constants.iter().skip(done) {
+            let (s, key) = match c {
+                Constant::String(units) => match self.new_string_units(units) {
+                    Ok(s) => (s, Some(self.heap.atoms.key(units))),
+                    Err(e) => {
+                        made = Err(e);
+                        break;
                     }
-                    _ => (Value::UNDEFINED, None),
-                };
-                if let Some(u) = self.vm.unit_mut(index)
-                    && let Some(last) = u.strings.last_mut()
-                {
-                    last.push(s);
-                }
+                },
+                _ => (Value::UNDEFINED, None),
+            };
+            if let Some(u) = self.vm.unit_mut(index)
+                && let (Some(strings), Some(keys)) = (
+                    u.strings.get_mut(func as usize),
+                    u.keys.get_mut(func as usize),
+                )
+            {
+                strings.push(s);
                 keys.push(key);
             }
-            if let Some(u) = self.vm.unit_mut(index) {
-                u.keys.push(keys);
-            }
         }
-        Ok(())
+        self.vm.temps.truncate(base);
+        made
     }
 
     /// Runs a compiled script in the agent's realm: its global
@@ -613,6 +645,7 @@ impl Agent {
     }
 
     fn push_script_frame(&mut self, unit: u32) -> Res<()> {
+        self.fill_function(unit, 0, &[])?;
         let code = self.unit_code(unit).ok_or(Abrupt::Throw)?;
         let regs = code.functions.first().map_or(0, |f| f.register_count);
         let global = self.realm().global;
@@ -1036,8 +1069,12 @@ impl Agent {
         }
         // What the call needs of its function, copied out: no count of
         // the shared code is taken on a call (J5.7a).
-        let Some((f, realm)) = self.vm.unit(unit).and_then(|u| {
+        let Some((f, realm, filled)) = self.vm.unit(unit).and_then(|u| {
             let f = u.code.functions.get(func as usize)?;
+            let filled = u
+                .strings
+                .get(func as usize)
+                .is_some_and(|s| s.len() >= f.constants.len());
             Some((
                 Callee {
                     kind: f.kind,
@@ -1046,10 +1083,15 @@ impl Agent {
                     register_count: f.register_count,
                 },
                 u.realm,
+                filled,
             ))
         }) else {
             return Err(Abrupt::Throw);
         };
+        // Its strings and names, at its first frame (J5.7c).
+        if !filled {
+            self.fill_function(unit, func, &[closure, env, this, new_target])?;
+        }
         if !construct
             && matches!(
                 f.kind,
@@ -1380,6 +1422,13 @@ impl Agent {
     /// The property key the constant `k` names.
     #[inline]
     fn key_constant(&self, unit: u32, func: u32, k: usize) -> PropertyKey {
+        debug_assert!(
+            self.vm
+                .unit(unit)
+                .and_then(|u| u.keys.get(func as usize))
+                .is_some_and(|keys| keys.len() > k),
+            "a name read from a function whose names are not made"
+        );
         self.vm
             .unit(unit)
             .and_then(|u| u.keys.get(func as usize))

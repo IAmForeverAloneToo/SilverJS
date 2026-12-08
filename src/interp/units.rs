@@ -378,4 +378,57 @@ caught + ' | ' + eval('6 * 7') + ' ' + new Function('return 1')()"#,
         assert!(live <= 2, "{live} live units");
         assert!(all <= super::INSTALLS_PER_COLLECTION + 1, "{all} slots");
     }
+
+    /// J5.7c: a unit's top level has its strings made as it is
+    /// installed; each other function its own as its first frame is
+    /// pushed (a generator's at its call), and one never run never has
+    /// them.
+    #[test]
+    fn a_function_s_strings_are_made_as_it_first_runs() {
+        let mut agent = Agent::new(AgentOptions::default());
+        let run = |agent: &mut Agent, source: &str| {
+            agent.scope(|scope| match scope.run_script(source) {
+                Ok(Outcome::Value(v)) => scope.to_text(v).unwrap_or_default(),
+                _ => "failed".to_owned(),
+            })
+        };
+        let text = run(
+            &mut agent,
+            "function never() { return 'never' + '-made'; }
+             function once() { return 'made' + '-once'; }
+             function* gen() { yield 'from' + '-gen'; }
+             var g = gen(); once()",
+        );
+        assert_eq!(text, "made-once");
+        // Each function's constants, and how many of its strings are made.
+        let made = |agent: &Agent, name: &str| {
+            let name: Vec<u16> = name.encode_utf16().collect();
+            agent
+                .vm
+                .unit_slots
+                .iter()
+                .find_map(|u| {
+                    let i = u.code.functions.iter().position(|f| *f.name == *name)?;
+                    let f = u.code.functions.get(i)?;
+                    let strings = u.strings.get(i).map_or(0, Vec::len);
+                    let keys = u.keys.get(i).map_or(0, Vec::len);
+                    assert_eq!(strings, keys);
+                    Some((f.constants.len(), strings))
+                })
+                .unwrap_or((usize::MAX, 0))
+        };
+        let (never, never_made) = made(&agent, "never");
+        assert!(never > 0);
+        assert_eq!(never_made, 0);
+        let (once, once_made) = made(&agent, "once");
+        assert!(once > 0);
+        assert_eq!(once_made, once);
+        // A generator's call is its first frame, which runs to its start.
+        let (gen_all, gen_made) = made(&agent, "gen");
+        assert!(gen_all > 0);
+        assert_eq!(gen_made, gen_all);
+        assert_eq!(run(&mut agent, "g.next().value"), "from-gen");
+        assert_eq!(made(&agent, "never").1, 0);
+        assert_eq!(run(&mut agent, "never()"), "never-made");
+    }
 }

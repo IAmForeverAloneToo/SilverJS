@@ -837,6 +837,7 @@ impl Agent {
         let Some((unit, env)) = self.module(m).map(|r| (r.unit, r.env)) else {
             return Ok(Value::UNDEFINED);
         };
+        self.fill_function(unit, 0, &[m, env])?;
         let code = self.unit_code(unit).ok_or(Abrupt::Throw)?;
         let regs = code.functions.first().map_or(0, |f| f.register_count);
         let args = u32::try_from(self.vm.stack.len()).unwrap_or(u32::MAX);

@@ -356,6 +356,8 @@ impl Agent {
         let field = |i: usize| slots.get(i).copied().unwrap_or(Value::UNDEFINED);
         let unit = u32::try_from(int(slots.get(UNIT))).unwrap_or(0);
         let func = u32::try_from(int(slots.get(FUNC))).unwrap_or(0);
+        // A generator's first run may be its function's first frame.
+        self.fill_function(unit, func, &[g, sent])?;
         let resume = u32::try_from(int(slots.get(RESUME))).unwrap_or(0);
         let base_offset = u32::try_from(int(slots.get(BASE))).unwrap_or(0);
         let mode = int(slots.get(MODE));
