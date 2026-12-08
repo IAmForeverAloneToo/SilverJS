@@ -468,9 +468,11 @@ pub enum PropertyKey {
 /// The agent's atoms. They are never collected in J2 (an id is
 /// permanent); collecting the ones no key holds is J6's, which must then
 /// hold the atoms of `statics` too.
-#[derive(Default)]
 pub(crate) struct Atoms {
-    ids: HashMap<Box<[u16]>, Atom>,
+    /// The atoms by their name's hash ([`name_hash`]): one, or the few
+    /// whose names share a hash.
+    ids: HashMap<u64, Slot, BuildHasherDefault<AddrHasher>>,
+    /// Each atom's name, kept once.
     names: Vec<Box<[u16]>>,
     /// What the names take, kept as they are added: read in constant
     /// time.
@@ -480,10 +482,33 @@ pub(crate) struct Atoms {
     /// for, a lookup after. A static's address is its own for the
     /// program's life, so the same address and length are the same text.
     statics: HashMap<(usize, usize), PropertyKey, BuildHasherDefault<AddrHasher>>,
+    /// The agent's key to its names' hashes, drawn as std's own hash
+    /// maps draw theirs, so that a page cannot choose names that collide.
+    seed: u64,
 }
 
-/// A hasher for a static name's address and length, which are spread
-/// already: a multiply each word, no more.
+/// The atoms of the names of one hash.
+enum Slot {
+    One(Atom),
+    Many(Vec<Atom>),
+}
+
+impl Default for Atoms {
+    fn default() -> Atoms {
+        use std::hash::BuildHasher;
+        let seed = std::collections::hash_map::RandomState::new().hash_one(0x5eed_u64);
+        Atoms {
+            ids: HashMap::default(),
+            names: Vec::new(),
+            bytes: 0,
+            statics: HashMap::default(),
+            seed: seed | 1,
+        }
+    }
+}
+
+/// A hasher for words that are spread already, or nearly: a static
+/// name's address and length, a name's hash. A multiply each word.
 #[derive(Default)]
 pub(crate) struct AddrHasher(u64);
 
@@ -507,6 +532,33 @@ impl Hasher for AddrHasher {
     }
 }
 
+/// The two halves of `a * b`, folded into one word.
+fn fold(a: u64, b: u64) -> u64 {
+    let p = u128::from(a) * u128::from(b);
+    (p as u64) ^ ((p >> 64) as u64)
+}
+
+/// A name's hash under the agent's `seed` (J5.7c): its `len` units read
+/// four to a word, each word mixed in by a folded multiply keyed by the
+/// seed, as the fast hashers of std's ecosystem mix theirs.
+fn name_hash(seed: u64, len: usize, units: impl Iterator<Item = u16>) -> u64 {
+    const K: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut h = fold(seed ^ len as u64, K);
+    let (mut word, mut n) = (0u64, 0);
+    for u in units {
+        word = (word << 16) | u64::from(u);
+        n += 1;
+        if n == 4 {
+            h = fold(h ^ word, seed ^ K);
+            (word, n) = (0, 0);
+        }
+    }
+    if n > 0 {
+        h = fold(h ^ word ^ (n << 62), seed ^ K);
+    }
+    h
+}
+
 impl Atoms {
     /// The key of the engine's own name `name` (J5.7c): as [`Atoms::key`]
     /// makes it from the name's units, made once.
@@ -521,16 +573,67 @@ impl Atoms {
         key
     }
 
+    /// The atom of the name of hash `hash` whose units `same` finds
+    /// equal, if one is interned.
+    fn find(&self, hash: u64, same: impl Fn(&[u16]) -> bool) -> Option<Atom> {
+        let name = |a: &Atom| self.names.get(a.0 as usize).is_some_and(|n| same(n));
+        match self.ids.get(&hash)? {
+            Slot::One(a) => name(a).then_some(*a),
+            Slot::Many(atoms) => atoms.iter().find(|a| name(a)).copied(),
+        }
+    }
+
+    /// `owned` made an atom, its hash `hash`: not interned yet.
+    fn add(&mut self, hash: u64, owned: Box<[u16]>) -> Atom {
+        let atom = Atom(u32::try_from(self.names.len()).unwrap_or(u32::MAX));
+        self.bytes += owned.len() * 4 + 48;
+        self.names.push(owned);
+        match self.ids.entry(hash) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(Slot::One(atom));
+            }
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                let slot = e.get_mut();
+                match slot {
+                    Slot::One(first) => *slot = Slot::Many(vec![*first, atom]),
+                    Slot::Many(atoms) => atoms.push(atom),
+                }
+            }
+        }
+        atom
+    }
+
     pub(crate) fn intern(&mut self, units: &[u16]) -> Atom {
-        if let Some(&atom) = self.ids.get(units) {
+        let hash = name_hash(self.seed, units.len(), units.iter().copied());
+        if let Some(atom) = self.find(hash, |name| name == units) {
             return atom;
         }
-        let atom = Atom(u32::try_from(self.names.len()).unwrap_or(u32::MAX));
-        let owned: Box<[u16]> = units.into();
-        self.bytes += owned.len() * 4 + 48;
-        self.names.push(owned.clone());
-        self.ids.insert(owned, atom);
-        atom
+        self.add(hash, units.into())
+    }
+
+    /// The key the string `cell` makes (J5.7c): as [`Atoms::key`] makes
+    /// it from the string's units, read where they are, copied out only
+    /// for a name not interned yet.
+    pub(crate) fn key_of(&mut self, cell: &StringCell) -> PropertyKey {
+        let len = cell.len();
+        if len <= 10
+            && cell
+                .unit(0)
+                .is_some_and(|u| (u16::from(b'0')..=u16::from(b'9')).contains(&u))
+        {
+            let mut digits = [0u16; 10];
+            for (d, u) in digits.iter_mut().zip(cell.iter()) {
+                *d = u;
+            }
+            return self.key(digits.get(..len).unwrap_or_default());
+        }
+        let hash = name_hash(self.seed, len, cell.iter());
+        if let Some(atom) = self.find(hash, |name| {
+            name.len() == len && name.iter().copied().eq(cell.iter())
+        }) {
+            return PropertyKey::Atom(atom);
+        }
+        PropertyKey::Atom(self.add(hash, cell.to_units().into()))
     }
 
     pub(crate) fn intern_str(&mut self, text: &str) -> Atom {
@@ -640,5 +743,55 @@ mod tests {
         assert_eq!(atoms.static_key(text), long);
         assert_eq!(atoms.static_key("12"), PropertyKey::Index(12));
         assert_eq!(atoms.static_key("12"), PropertyKey::Index(12));
+    }
+
+    /// J5.7c: a string's key, read where its units are, is the key its
+    /// units make: narrow, wide, a window of a buffer, an index's digits
+    /// and digits that are no index; and a name met first in a string
+    /// is the same atom met later by its units.
+    #[test]
+    fn a_string_keys_as_its_units_do() {
+        let mut atoms = Atoms::default();
+        let long = "w".repeat(BUFFER_FROM);
+        let (a, b) = (StringCell::from_str(&long), StringCell::from_str("indow"));
+        let (window, ..) = concat_window(&a, &b);
+        assert!(matches!(window.units, Units::Window { .. }));
+        let cells = [
+            StringCell::from_str("caf\u{e9}"),
+            StringCell::from_str("\u{3b1}\u{3b2}"),
+            StringCell::from_units(&[0xD800, 0x61]),
+            StringCell::from_str(""),
+            StringCell::from_str("4294967294"),
+            StringCell::from_str("4294967295"),
+            StringCell::from_str("07"),
+            StringCell::from_str("12345678901"),
+            window,
+        ];
+        for cell in &cells {
+            let first = atoms.key_of(cell);
+            assert_eq!(first, atoms.key(&cell.to_units()), "{}", cell.to_text());
+            assert_eq!(first, atoms.key_of(cell));
+        }
+        assert_eq!(
+            atoms.key_of(&StringCell::from_str("4294967294")),
+            PropertyKey::Index(4_294_967_294)
+        );
+    }
+
+    /// J5.7c: names that share a hash are each their own atom, found again
+    /// by their units.
+    #[test]
+    fn names_sharing_a_hash_stay_apart() {
+        let mut atoms = Atoms::default();
+        let (x, y, z) = (units("x"), units("y"), units("z"));
+        let ax = atoms.add(7, x.clone().into());
+        let ay = atoms.add(7, y.clone().into());
+        let az = atoms.add(7, z.clone().into());
+        assert!(ax != ay && ay != az && ax != az);
+        assert_eq!(atoms.find(7, |n| n == x.as_slice()), Some(ax));
+        assert_eq!(atoms.find(7, |n| n == y.as_slice()), Some(ay));
+        assert_eq!(atoms.find(7, |n| n == z.as_slice()), Some(az));
+        assert_eq!(atoms.find(7, |n| n == units("w").as_slice()), None);
+        assert_eq!(atoms.find(8, |n| n == x.as_slice()), None);
     }
 }

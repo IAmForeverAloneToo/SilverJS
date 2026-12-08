@@ -411,19 +411,25 @@ impl Agent {
         }
         match v.as_reference() {
             Some((RefKind::Symbol, s)) => Ok(PropertyKey::Symbol(s)),
-            Some((RefKind::String, _)) => {
-                let units = self.string_units(v).unwrap_or_default();
-                Ok(self.heap.atoms.key(&units))
-            }
+            Some((RefKind::String, _)) => Ok(self.string_key(v)),
             _ => {
                 let p = self.primitive(v, Some(true))?;
                 if let Some((RefKind::Symbol, s)) = p.as_reference() {
                     return Ok(PropertyKey::Symbol(s));
                 }
                 let s = self.string_value(p)?;
-                let units = self.string_units(s).unwrap_or_default();
-                Ok(self.heap.atoms.key(&units))
+                Ok(self.string_key(s))
             }
+        }
+    }
+
+    /// The key the string `s` makes, its units read where they are
+    /// (J5.7c); the empty string's for a value that is no string.
+    pub(crate) fn string_key(&mut self, s: Value) -> PropertyKey {
+        let heap = &mut self.heap;
+        match s.as_string().and_then(|i| heap.strings.get(i)) {
+            Some(cell) => heap.atoms.key_of(cell),
+            None => heap.atoms.key(&[]),
         }
     }
 
