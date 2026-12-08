@@ -775,3 +775,76 @@ fn a_descriptor_with_getters_proxies_or_inherited_fields_reads_them_all() {
          Cannot both specify accessors and a value or writable attribute / a:1w,b:2e,c:3e,d:4w,e:5\""
     );
 }
+
+#[test]
+fn collections_held_while_a_realm_is_set_up_run_past_the_budget() {
+    // J5.7c F: what a hold's code makes stays uncollected until the heap
+    // is its budget past where the hold began; then a collection runs
+    // anyway and the rest goes at the usual pace (the lead's condition:
+    // no code in a hold grows the heap without bound).
+    let mut agent = Agent::new(AgentOptions::default());
+    // Under gc-stress, which collects at every allocation, hold or none,
+    // fewer: the counts below would take an hour there.
+    let (kept_n, garbage_n) = if cfg!(feature = "gc-stress") {
+        (500, 2_000)
+    } else {
+        (20_000, 200_000)
+    };
+    // Kept: about 3 MB, past the first collection's 1 MB.
+    let kept = format!(
+        "var kept = []; for (var i = 0; i < {kept_n}; i++) kept.push({{ i: i, s: 'x' + i }}); kept.length"
+    );
+    let before = agent.heap.collections;
+    let text = agent.scope(|scope| {
+        scope.holding_collection(64 << 20, |scope| match scope.run_script(&kept) {
+            Ok(Outcome::Value(v)) => scope.to_text(v).unwrap_or_default(),
+            _ => "failed".to_owned(),
+        })
+    });
+    assert_eq!(text, kept_n.to_string());
+    if !cfg!(feature = "gc-stress") {
+        assert_eq!(agent.heap.collections, before, "none within the budget");
+    }
+    assert_eq!(agent.held_until, None, "the hold ended with its code");
+    // Garbage past a 1 MB budget: collected as it goes, the heap bounded.
+    let garbage =
+        format!("for (var i = 0; i < {garbage_n}; i++) {{ var o = {{ i: i, s: 'y' + i }}; }} i");
+    let before = agent.heap.collections;
+    let start = agent.heap.bytes();
+    let text = agent.scope(|scope| {
+        scope.holding_collection(1 << 20, |scope| {
+            let text = match scope.run_script(&garbage) {
+                Ok(Outcome::Value(v)) => scope.to_text(v).unwrap_or_default(),
+                _ => "failed".to_owned(),
+            };
+            (text, scope.agent_ref().held_until)
+        })
+    });
+    assert_eq!(text.0, garbage_n.to_string());
+    // Under gc-stress the heap never grows a budget past the hold's
+    // start, every allocation collecting: the hold is never spent there.
+    if !cfg!(feature = "gc-stress") {
+        assert_eq!(text.1, None, "the budget spent ends the hold");
+    }
+    assert!(
+        agent.heap.collections > before + 1,
+        "collected past the budget"
+    );
+    assert!(
+        agent.heap.bytes() < start + (16 << 20),
+        "{} bytes",
+        agent.heap.bytes() - start
+    );
+    // Nested: an inner hold keeps within its outer's budget, and the
+    // outer goes on after it.
+    agent.scope(|scope| {
+        scope.holding_collection(8 << 20, |scope| {
+            let outer = scope.agent_ref().held_until;
+            scope.holding_collection(64 << 20, |scope| {
+                assert_eq!(scope.agent_ref().held_until, outer);
+            });
+            assert_eq!(scope.agent_ref().held_until, outer);
+        });
+    });
+    assert_eq!(agent.held_until, None);
+}

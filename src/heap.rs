@@ -351,7 +351,6 @@ pub struct HeapStats {
     pub collections: u64,
 }
 
-/// The heap of one agent.
 /// A property descriptor's fields, in the order ToPropertyDescriptor
 /// reads them (section 6.2.6.5).
 pub(crate) const DESCRIPTOR_FIELDS: [&str; 6] = [
@@ -363,6 +362,7 @@ pub(crate) const DESCRIPTOR_FIELDS: [&str; 6] = [
     "set",
 ];
 
+/// The heap of one agent.
 pub(crate) struct Heap {
     pub(crate) objects: Arena<ObjectCell>,
     pub(crate) strings: Arena<StringCell>,

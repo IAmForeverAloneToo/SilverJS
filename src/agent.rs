@@ -99,6 +99,9 @@ pub struct Agent {
     free_roots: Vec<u32>,
     limit: usize,
     next_collection: usize,
+    /// While collections are held ([`Scope::holding_collection`]): the
+    /// heap's size past which one runs anyway.
+    pub(crate) held_until: Option<usize>,
     /// Collect at every `stress`-th allocation (0: by the heap's growth
     /// alone; 1, every allocation: the `gc-stress` feature, or a test).
     stress: u32,
@@ -132,6 +135,7 @@ impl Agent {
             free_roots: Vec::new(),
             limit: options.heap_limit,
             next_collection: FIRST_COLLECTION,
+            held_until: None,
             stress: u32::from(cfg!(feature = "gc-stress")),
             stress_count: 0,
             vm: crate::interp::Vm::default(),
@@ -284,7 +288,14 @@ impl Agent {
             self.stress_count += 1;
             self.stress_count >= self.stress
         };
-        if stressed || wanted > self.next_collection || wanted > self.limit {
+        // Held, the heap's growth collects only past the hold's budget,
+        // which ends the hold (J5.7c).
+        let past_hold = self.held_until.is_some_and(|until| wanted > until);
+        if past_hold {
+            self.held_until = None;
+        }
+        let grown = wanted > self.next_collection && self.held_until.is_none();
+        if stressed || grown || wanted > self.limit {
             self.stress_count = 0;
             self.collect();
             // The next collection waits for growth past this request too:
@@ -941,6 +952,25 @@ impl<'a> Scope<'a> {
     /// A collection now.
     pub fn collect(&mut self) {
         self.agent.collect();
+    }
+
+    /// Runs `f` with the heap's collections held (J5.7c): what `f` makes,
+    /// a realm's bindings set up, say, is mostly kept, and collecting
+    /// while it grows marks it over and over. The hold has a budget, the
+    /// lead's condition (2026-12-08): once the heap is `cap` bytes past
+    /// its size as the hold began, a collection runs anyway and the rest
+    /// of `f` runs at the usual pace, so that no code run in a hold can
+    /// grow the heap without bound. The heap's limit is held to as ever.
+    /// Holds nest, an inner one within its outer's budget.
+    pub fn holding_collection<R>(&mut self, cap: usize, f: impl FnOnce(&mut Scope<'a>) -> R) -> R {
+        let outer = self.agent.held_until;
+        let until = self.agent.heap.bytes().saturating_add(cap);
+        self.agent.held_until = Some(outer.map_or(until, |o| o.min(until)));
+        let out = f(self);
+        // The outer hold goes on unless its budget is spent.
+        let now = self.agent.heap.bytes();
+        self.agent.held_until = outer.filter(|&o| now <= o);
+        out
     }
 
     pub fn heap_stats(&self) -> HeapStats {
