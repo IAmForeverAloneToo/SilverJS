@@ -352,6 +352,17 @@ pub struct HeapStats {
 }
 
 /// The heap of one agent.
+/// A property descriptor's fields, in the order ToPropertyDescriptor
+/// reads them (section 6.2.6.5).
+pub(crate) const DESCRIPTOR_FIELDS: [&str; 6] = [
+    "enumerable",
+    "configurable",
+    "value",
+    "writable",
+    "get",
+    "set",
+];
+
 pub(crate) struct Heap {
     pub(crate) objects: Arena<ObjectCell>,
     pub(crate) strings: Arena<StringCell>,
@@ -361,6 +372,9 @@ pub(crate) struct Heap {
     pub(crate) atoms: Atoms,
     /// The key `length`, which arrays answer for themselves.
     pub(crate) length_key: PropertyKey,
+    /// The keys of a property descriptor's fields, in
+    /// [`DESCRIPTOR_FIELDS`]' order (J5.7c).
+    pub(crate) descriptor_keys: [PropertyKey; 6],
     pub(crate) collections: u64,
     /// The registries' tables (internal cells) whose cleared lists the
     /// last collections filled, for their cleanup jobs.
@@ -380,6 +394,8 @@ impl Heap {
     pub(crate) fn new() -> Heap {
         let mut atoms = Atoms::default();
         let length_key = PropertyKey::Atom(atoms.intern_str("length"));
+        let descriptor_keys =
+            DESCRIPTOR_FIELDS.map(|name| PropertyKey::Atom(atoms.intern_str(name)));
         Heap {
             objects: Arena::new(),
             strings: Arena::new(),
@@ -388,6 +404,7 @@ impl Heap {
             internals: Arena::new(),
             atoms,
             length_key,
+            descriptor_keys,
             collections: 0,
             finalized: Vec::new(),
             string_copies: 0,

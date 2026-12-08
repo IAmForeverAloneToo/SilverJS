@@ -685,3 +685,93 @@ fn a_large_frame_charges_the_budget() {
     // three calls ran, not thousands.
     assert_eq!(run_in(&mut agent, "n"), "3");
 }
+
+#[test]
+fn a_plain_descriptor_reads_as_the_full_steps_do() {
+    // J5.7c E: where ToPropertyDescriptor's fast path answers, its answer
+    // is the full steps'; and it answers only for an ordinary object
+    // whose prototypes hold no field, its own fields data properties no
+    // step on which can throw.
+    let source = "[
+        {}, { value: 1 }, { value: undefined },
+        { writable: true, value: 'x', enumerable: 1, configurable: '' },
+        { get: function () {}, set: undefined }, { get: undefined },
+        { set: function () {}, enumerable: true },
+        { get: 1 }, { get: function () {}, value: 1 },
+        { get value() { return 2; } },
+        Object.create({ value: 1 }),
+        Object.create(null, { value: { value: 3, enumerable: true } }),
+        Object.create(null),
+        Object.create({ get value() { return 1; } }),
+        [1], function () {}, new Proxy({ value: 1 }, {}),
+        { junk: 1, value: NaN, configurable: 0 },
+        Object.create({ junk: 1 }),
+        Object.assign(Object.create(Object.create({})), { value: 9 }),
+    ]";
+    let fast = [
+        true, true, true, true, true, true, true, false, false, false, false, true, true, false,
+        false, false, false, true, true, true,
+    ];
+    let mut agent = Agent::new(AgentOptions::default());
+    let unit = crate::compiler::compile(source, crate::parser::Goal::Script).expect("it compiles");
+    let crate::interp::Completion::Normal(list) =
+        agent.run_compiled(unit, crate::interp::Origin::Script(std::rc::Rc::from("")))
+    else {
+        panic!("the list was not made");
+    };
+    agent.vm.temps.push(list);
+    let o = list.as_object().expect("an array");
+    for (i, &expected) in fast.iter().enumerate() {
+        let index = u32::try_from(i).expect("small");
+        let Some(crate::object::OwnProperty::Data { value: v, .. }) = agent
+            .heap
+            .get_own_property(o, crate::string::PropertyKey::Index(index))
+        else {
+            panic!("no candidate {i}");
+        };
+        let plain = agent.plain_descriptor(v);
+        assert_eq!(plain.is_some(), expected, "candidate {i}");
+        if let Some(plain) = plain {
+            assert_eq!(
+                Ok(plain),
+                agent.full_descriptor(v).map_err(|_| ()),
+                "candidate {i}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_descriptor_with_getters_proxies_or_inherited_fields_reads_them_all() {
+    // J5.7c E: what the fast path leaves to the full steps is read as
+    // they read it: a getter called, a proxy's traps in the fields'
+    // order, a field inherited from Object.prototype or a prototype of
+    // the object's own, and each error the steps throw.
+    let out = run("var log = [];
+        var o = {};
+        Object.defineProperty(o, 'a', { get value() { log.push('getter'); return 1; }, writable: true });
+        var handler = {
+            has(t, k) { log.push('has ' + String(k)); return k in t; },
+            get(t, k) { log.push('get ' + String(k)); return t[k]; },
+        };
+        Object.defineProperty(o, 'b', new Proxy({ value: 2, enumerable: true }, handler));
+        Object.prototype.enumerable = true;
+        Object.defineProperty(o, 'c', { value: 3 });
+        delete Object.prototype.enumerable;
+        Object.defineProperty(o, 'd', Object.create({ value: 4, writable: true }));
+        Object.defineProperty(o, 'e', Object.create({ get value() { log.push('inherited'); return 5; } }));
+        var errors = [];
+        try { Object.defineProperty(o, 'f', { get: 1 }); } catch (e) { errors.push(e.message); }
+        try { Object.defineProperty(o, 'g', { get: function () {}, value: 1 }); } catch (e) { errors.push(e.message); }
+        var shown = ['a', 'b', 'c', 'd', 'e'].map(function (k) {
+            var d = Object.getOwnPropertyDescriptor(o, k);
+            return k + ':' + d.value + (d.writable ? 'w' : '') + (d.enumerable ? 'e' : '') + (d.configurable ? 'c' : '');
+        });
+        [log.join(), errors.join(' | '), shown.join()].join(' / ')");
+    assert_eq!(
+        out,
+        "\"getter,has enumerable,get enumerable,has configurable,has value,get value,has writable,\
+         has get,has set,inherited / Getter must be a function: 1 | Invalid property descriptor. \
+         Cannot both specify accessors and a value or writable attribute / a:1w,b:2e,c:3e,d:4w,e:5\""
+    );
+}

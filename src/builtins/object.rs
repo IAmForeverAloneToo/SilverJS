@@ -210,22 +210,88 @@ impl Agent {
         Ok(o)
     }
 
+    /// ToPropertyDescriptor's answer for the common case (J5.7c), the
+    /// same the full steps give, without their generic reads: `v` and
+    /// every object of its prototype chain ordinary, no prototype holding
+    /// any of a descriptor's fields, and each field `v` holds a data
+    /// property, no step on which can throw. `None` for anything else,
+    /// which the full steps take, and with them every getter, proxy,
+    /// inherited field and error (the lead's condition, 2026-12-08).
+    pub(crate) fn plain_descriptor(&self, v: Value) -> Option<Descriptor> {
+        let keys = self.heap.descriptor_keys;
+        let ordinary = |i: u32| {
+            self.heap
+                .objects
+                .get(i)
+                .is_some_and(|c| c.kind() == ObjectKind::Ordinary)
+        };
+        let o = v.as_object().filter(|&o| ordinary(o))?;
+        let mut proto = self.heap.get_prototype_of(o);
+        for _ in 0..64 {
+            let Some(p) = proto.as_object() else {
+                break;
+            };
+            if !ordinary(p)
+                || keys
+                    .iter()
+                    .any(|&k| self.heap.get_own_property(p, k).is_some())
+            {
+                return None;
+            }
+            proto = self.heap.get_prototype_of(p);
+        }
+        if proto.as_object().is_some() {
+            return None;
+        }
+        let mut d = Descriptor::default();
+        for (name, key) in crate::heap::DESCRIPTOR_FIELDS.into_iter().zip(keys) {
+            let x = match self.heap.get_own_property(o, key) {
+                None => continue,
+                Some(OwnProperty::Data { value, .. }) => value,
+                Some(OwnProperty::Accessor { .. }) => return None,
+            };
+            match name {
+                "enumerable" => d.enumerable = Some(self.to_boolean(x)),
+                "configurable" => d.configurable = Some(self.to_boolean(x)),
+                "value" => d.value = Some(x),
+                "writable" => d.writable = Some(self.to_boolean(x)),
+                _ => {
+                    if !x.is_undefined() && !self.is_callable(x) {
+                        return None;
+                    }
+                    if name == "get" {
+                        d.get = Some(x);
+                    } else {
+                        d.set = Some(x);
+                    }
+                }
+            }
+        }
+        if (d.get.is_some() || d.set.is_some()) && (d.value.is_some() || d.writable.is_some()) {
+            return None;
+        }
+        Some(d)
+    }
+
     /// ToPropertyDescriptor (section 6.2.6.5).
     pub(crate) fn descriptor_of(&mut self, v: Value) -> Res<Descriptor> {
+        match self.plain_descriptor(v) {
+            Some(d) => Ok(d),
+            None => self.full_descriptor(v),
+        }
+    }
+
+    /// ToPropertyDescriptor's steps as the specification writes them.
+    pub(crate) fn full_descriptor(&mut self, v: Value) -> Res<Descriptor> {
         if v.as_object().is_none() {
             let text = self.display(v);
             return Err(self.type_error(format!("Property description must be an object: {text}")));
         }
         let mut d = Descriptor::default();
-        for name in [
-            "enumerable",
-            "configurable",
-            "value",
-            "writable",
-            "get",
-            "set",
-        ] {
-            let key = self.name_key(Name::Str(name));
+        for (name, key) in crate::heap::DESCRIPTOR_FIELDS
+            .into_iter()
+            .zip(self.heap.descriptor_keys)
+        {
             if !self.has_property(v, key)? {
                 continue;
             }
