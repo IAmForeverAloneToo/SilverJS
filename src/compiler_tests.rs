@@ -654,3 +654,102 @@ fn the_validator_refuses_broken_units() {
     }));
     assert!(good.validate().is_ok());
 }
+
+#[test]
+fn the_validator_bounds_loops_handlers_and_frames() {
+    // J5.7b: what a unit read from bytes may not say, though each part
+    // of it is in range. The offsets of a function's instructions.
+    let starts = |u: &CompiledUnit, f: usize| {
+        let code = &u.functions[f].code;
+        let mut pc = 0;
+        let mut out = Vec::new();
+        while (pc as usize) < code.len() {
+            let instr = decode(code, pc).expect("an instruction");
+            out.push((pc, instr.op));
+            pc += instr.len;
+        }
+        out
+    };
+    // Only a loop's jump goes back: the same jump, not charging the
+    // budget, could loop without end.
+    let good = unit("var i = 0; while (true) { if (i++ > 2) break; continue; }");
+    let back = starts(&good, 0)
+        .into_iter()
+        .filter(|&(_, op)| op == Op::JumpLoop)
+        .map(|(pc, _)| pc as usize)
+        .collect::<Vec<_>>();
+    assert_eq!(back.len(), 2, "{}", good.disassemble());
+    for at in back {
+        let mut u = good.clone();
+        u.functions[0].code[at] = Op::Jump as u8;
+        assert_eq!(
+            u.validate(),
+            Err(format!("function 0: the jump at {at} goes back"))
+        );
+    }
+    // A handler's code follows what it guards.
+    let good = unit("try { x; } catch (e) { e; }");
+    let mut u = good.clone();
+    let h = &mut u.functions[0].handlers[0];
+    assert!(h.start < h.end);
+    h.target = h.start;
+    assert!(u.validate().unwrap_err().contains("a bad handler"));
+    // No frame larger than the stack holds.
+    let mut u = good.clone();
+    u.functions[0].register_count = crate::interp::MAX_STACK_SLOTS as u32;
+    assert!(u.validate().is_ok());
+    u.functions[0].register_count += 1;
+    assert_eq!(
+        u.validate(),
+        Err("function 0: more registers than the stack holds".into())
+    );
+}
+
+#[test]
+fn a_unit_comes_back_from_its_bytes_as_it_was() {
+    // J5.7b: every field written and read back, of units with constants
+    // of each kind, handlers, closures, templates, generators and a
+    // module.
+    let sources = [
+        "var a = 1.5, b = 'two', c = 10n; function f(x, y) { return x + y + a; } f(1, 2);",
+        "let t = (s, ...v) => s.raw.join('|'); t`a${1}b\u{41}${2}c`; try { throw 1 } catch (e) { e } finally { 2 }",
+        "function* g() { yield 1; yield* [2, 3]; } class C extends Object { #p = 1; static s = 2; m() { return this.#p; } }",
+        "async function h(a = 1, { b } = {}) { await null; return arguments.length; }",
+    ];
+    for source in sources {
+        let u = unit(source);
+        let bytes = crate::compiler::unit_to_bytes(&u);
+        let back = crate::compiler::unit_from_bytes(&bytes).expect("it reads back");
+        assert_eq!(back, u, "{source}");
+        // Any shorter: refused, never misread.
+        for cut in [0, 3, 8, bytes.len() / 2, bytes.len() - 1] {
+            assert!(
+                crate::compiler::unit_from_bytes(&bytes[..cut]).is_err(),
+                "{cut}"
+            );
+        }
+        // Longer, or of another format: refused.
+        let mut longer = bytes.clone();
+        longer.push(0);
+        assert!(crate::compiler::unit_from_bytes(&longer).is_err());
+        let mut other = bytes.clone();
+        other[4] = other[4].wrapping_add(1);
+        assert!(crate::compiler::unit_from_bytes(&other).is_err());
+        // Of another build of SilverJS: its stamp's last byte changed.
+        let stamp_end = 12 + crate::compiler::STAMP.len();
+        let mut another = bytes.clone();
+        another[stamp_end - 1] ^= 1;
+        assert_eq!(
+            crate::compiler::unit_from_bytes(&another).err().as_deref(),
+            Some("compiled by another build of SilverJS")
+        );
+    }
+    let module = crate::compiler::compile(
+        "import x, { y as z } from './a.js' with { type: 'json' }; export const w = x; export * from './b.js'; await 1;",
+        crate::parser::Goal::Module,
+    )
+    .expect("it compiles");
+    let back = crate::compiler::unit_from_bytes(&crate::compiler::unit_to_bytes(&module))
+        .expect("it reads back");
+    assert_eq!(back, module);
+}

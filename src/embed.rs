@@ -86,6 +86,22 @@ impl Compiled {
     }
 }
 
+impl Compiled {
+    /// Its bytes (J5.7b): what an embedder keeps to run it again without
+    /// compiling it, in this build's format.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        crate::compiler::unit_to_bytes(&self.0)
+    }
+
+    /// The script `bytes` hold (J5.7b), or why they are refused. Bytes are
+    /// a trust boundary: every field is decoded within them and the whole
+    /// unit checked as the interpreter needs it before any of it runs;
+    /// bytes of another format are refused.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Compiled, String> {
+        crate::compiler::unit_from_bytes(bytes).map(|unit| Compiled(std::sync::Arc::new(unit)))
+    }
+}
+
 /// A compiled script is shared between threads.
 const fn shared<T: Send + Sync>() {}
 const _: () = shared::<Compiled>();

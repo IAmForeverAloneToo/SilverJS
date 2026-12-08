@@ -25,12 +25,14 @@
 //! nothing.
 
 mod bytecode;
+mod bytes;
 mod codegen;
 mod scope;
 
 use std::fmt::Write as _;
 
 pub use bytecode::{Instr, Op, Operand, decode};
+pub use bytes::{FORMAT, STAMP, unit_from_bytes, unit_to_bytes};
 
 use crate::SyntaxError;
 use crate::ast::Program;
@@ -488,7 +490,9 @@ impl CompiledUnit {
     /// Checks the unit's structure: every instruction decodes, every jump
     /// and handler lands on an instruction, every register, constant,
     /// name, inline-cache slot, scope and function an operand names
-    /// exists, and no function's code runs off its end. What the
+    /// exists, no function's code runs off its end, only a loop's jump
+    /// (which charges the step budget) goes back, a handler follows what
+    /// it guards, and no frame is larger than the stack holds. What the
     /// compiler writes always passes; a unit read from bytes must pass
     /// before it is run.
     pub fn validate(&self) -> Result<(), String> {
@@ -535,7 +539,7 @@ impl CompiledUnit {
                         Operand::Reg if args.is_some_and(|(first, _)| first == i) => false,
                         Operand::Reg => *value >= i64::from(f.register_count),
                         Operand::Jump => {
-                            jumps.push((pc, instr.target()));
+                            jumps.push((pc, instr.target(), instr.op));
                             false
                         }
                         Operand::Imm => false,
@@ -572,14 +576,23 @@ impl CompiledUnit {
             if !matches!(last, Some(Op::Return | Op::Throw | Op::Jump | Op::JumpLoop)) {
                 return fail("the code runs off its end".into());
             }
-            for (from, to) in jumps {
+            for (from, to, op) in jumps {
                 if !to.is_some_and(|t| starts.contains(&t)) {
                     return fail(format!("the jump at {from} lands off an instruction"));
+                }
+                // Only a loop's jump goes back, and it charges the run's
+                // budget as it does: any other going back could loop
+                // without end, the budget never asked (J5.7b).
+                if op != Op::JumpLoop && to.is_some_and(|t| t <= from) {
+                    return fail(format!("the jump at {from} goes back"));
                 }
             }
             for h in &f.handlers {
                 let bad_context = h.context.is_some_and(|r| r >= f.register_count);
-                if h.start > h.end || !starts.contains(&h.target) || bad_context {
+                // A handler's code follows what it guards: a throw never
+                // lands back where it may throw again without a loop.
+                if h.start > h.end || h.target < h.end || !starts.contains(&h.target) || bad_context
+                {
                     return fail(format!("a bad handler {h:?}"));
                 }
             }
@@ -591,6 +604,9 @@ impl CompiledUnit {
             }
             if f.param_count > f.register_count {
                 return fail("more parameters than registers".into());
+            }
+            if f.register_count as usize > crate::interp::MAX_STACK_SLOTS {
+                return fail("more registers than the stack holds".into());
             }
         }
         Ok(())

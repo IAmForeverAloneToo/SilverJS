@@ -399,6 +399,15 @@ impl<'s, 'a> Gen<'s, 'a> {
     pub(super) fn jump(&mut self, op: Op, l: Label) {
         let start = self.pc();
         let target = self.labels.get(l.0 as usize).copied().flatten();
+        // A label already placed is behind, so the jump goes back: it is a
+        // loop's, whatever made it (a `continue` to a loop's head), and
+        // charges the run's budget as a loop's does, or a loop that only
+        // `continue`s could never be stopped.
+        let op = if op == Op::Jump && target.is_some() {
+            Op::JumpLoop
+        } else {
+            op
+        };
         let offset = target.map_or(0, |t| i64::from(t) - i64::from(start));
         if let Some(at) = encode(&mut self.code, op, &[offset])
             && target.is_none()

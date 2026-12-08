@@ -1,0 +1,11 @@
+# Tokens for silverjs_bytecode: the format's head, for input taken as
+# bytes as it is; then changes of four bytes (three of an offset, one of
+# a value) near a unit's start, and the values most often out of range.
+head="SJSU\x01\x00\x00\x00"
+early_zero="\x10\x00\x00\x00"
+early_max="\x20\x00\x00\xff"
+late_max="\xff\xff\x00\xff"
+value_max="\xff"
+value_high="\x80"
+value_zero="\x00"
+count_max="\xff\xff\xff\xff"

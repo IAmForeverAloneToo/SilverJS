@@ -51,6 +51,15 @@ use crate::value::{RefKind, Value};
 /// ("Maximum call stack size exceeded"), as the reference browser
 /// throws at about this depth.
 pub(crate) const MAX_FRAMES: usize = 10_000;
+/// The most registers the frames on the stack hold in all (8 MB of
+/// values, eight times the reference browser's whole stack): past it a
+/// call throws as a recursion too deep does, whatever the unit says its
+/// functions need (J5.7b: a unit read from bytes may say anything the
+/// validator lets through, which bounds each function by this too). It
+/// bounds a collection's work as well, which marks from every register.
+pub(crate) const MAX_STACK_SLOTS: usize = 1 << 20;
+/// The registers a frame's start fills for one step charged.
+pub(crate) const REGISTERS_PER_STEP: u32 = 64;
 /// The most nested runs native code may start (a getter calling a
 /// getter...), each of which uses the Rust stack.
 pub(crate) const MAX_REENTRY: u32 = 256;
@@ -301,10 +310,17 @@ impl Vm {
         })
     }
 
-    /// Every value the interpreter holds.
+    /// Every value the interpreter holds that refers to the heap (the
+    /// stack's others, most of a large frame's registers, are passed over
+    /// here rather than copied for the collector to pass over).
     pub(crate) fn roots(&self) -> Vec<Value> {
-        let mut out = Vec::with_capacity(self.stack.len() + self.frames.len() * 5 + 64);
-        out.extend_from_slice(&self.stack);
+        let mut out = Vec::with_capacity(self.frames.len() * 6 + 64);
+        out.extend(
+            self.stack
+                .iter()
+                .copied()
+                .filter(|v| v.as_reference().is_some()),
+        );
         for job in &self.jobs {
             out.extend(job.values());
         }
@@ -601,9 +617,7 @@ impl Agent {
         let regs = code.functions.first().map_or(0, |f| f.register_count);
         let global = self.realm().global;
         let args = u32::try_from(self.vm.stack.len()).unwrap_or(u32::MAX);
-        self.vm
-            .stack
-            .resize(self.vm.stack.len() + regs as usize, Value::UNDEFINED);
+        self.grow_stack(regs)?;
         self.vm.frames.push(Frame {
             unit,
             func: 0,
@@ -1044,11 +1058,9 @@ impl Agent {
         {
             return Err(self.class_call_error(closure));
         }
-        let caller_realm = self.enter_realm(realm);
         let base = self.vm.stack.len();
-        self.vm
-            .stack
-            .resize(base + f.register_count as usize, Value::UNDEFINED);
+        self.grow_stack(f.register_count)?;
+        let caller_realm = self.enter_realm(realm);
         let params = (f.param_count as usize).min(argc);
         for i in 0..params {
             let v = self
@@ -1098,6 +1110,24 @@ impl Agent {
         self.tick()
     }
 
+    /// The stack grown by a frame's `regs` registers, undefined; a
+    /// `RangeError` instead if the frames would hold more than
+    /// [`MAX_STACK_SLOTS`].
+    pub(crate) fn grow_stack(&mut self, regs: u32) -> Res<()> {
+        let need = self.vm.stack.len().saturating_add(regs as usize);
+        if need > MAX_STACK_SLOTS {
+            return Err(self.throw_error(ErrorType::RangeError, messages::STACK_OVERFLOW));
+        }
+        // A frame's registers are filled as it starts: a step's work for
+        // every 64 of them, so that a frame of a unit read from bytes,
+        // as large as the validator lets it be, called again and again,
+        // asks the interrupt hook as a loop of steps would (J5.7b). A
+        // function the compiler writes rarely has as many.
+        self.charge(regs / REGISTERS_PER_STEP)?;
+        self.vm.stack.resize(need, Value::UNDEFINED);
+        Ok(())
+    }
+
     /// Charges a step; asks the interrupt hook every so many.
     #[inline]
     pub(crate) fn tick(&mut self) -> Res<()> {
@@ -1106,6 +1136,17 @@ impl Agent {
             return self.interrupt_check();
         }
         Ok(())
+    }
+
+    /// Charges `n` steps at once: the interrupt hook asked if they reach
+    /// the next check (once, however far past it they go).
+    #[inline]
+    pub(crate) fn charge(&mut self, n: u32) -> Res<()> {
+        if n < self.vm.steps {
+            self.vm.steps -= n;
+            return Ok(());
+        }
+        self.interrupt_check()
     }
 
     /// The interrupt hook asked, the steps counted afresh.

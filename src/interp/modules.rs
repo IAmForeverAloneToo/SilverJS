@@ -840,9 +840,7 @@ impl Agent {
         let code = self.unit_code(unit).ok_or(Abrupt::Throw)?;
         let regs = code.functions.first().map_or(0, |f| f.register_count);
         let args = u32::try_from(self.vm.stack.len()).unwrap_or(u32::MAX);
-        self.vm
-            .stack
-            .resize(self.vm.stack.len() + regs as usize, Value::UNDEFINED);
+        self.grow_stack(regs)?;
         self.vm.frames.push(super::Frame {
             unit,
             func: 0,

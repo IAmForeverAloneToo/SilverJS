@@ -635,9 +635,12 @@ which natives use far less than `Local`s; J6's benches report it.
     capture) every capture's span must be its. The rest is checked
     against QuickJS-ng, a black box, by a script out of the repository
     (J4.5a, the lead's condition);
-  - `silverjs_bytecode`: any bytes to the compiled-unit reader, which
-    must refuse what it did not write (a checksum and a structural
-    validation), never panic, never run it.
+  - `silverjs_bytecode`: a compiled unit's bytes, mutated, or any
+    bytes, to the compiled-unit reader, which refuses them or accepts a
+    unit that then runs to a value, a throw or the step budget, never
+    panicking and never reading out of bounds: the whole unit is
+    validated structurally as it is read, and no checksum stands in for
+    that (J5.7b, the lead's condition).
 - *Panics are bugs.* A panic in SilverJS ends the renderer, which the
   crash path already handles, so it is not an exploit; the fuzzers hold
   every target to no panic, and clippy's `indexing_slicing` and

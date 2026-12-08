@@ -361,12 +361,20 @@ caught + ' | ' + eval('6 * 7') + ' ' + new Function('return 1')()"#,
 
     /// 100,000 evals keep the units flat: no more slots than a
     /// collection's worth of installs (the lead's test, 2026-11-26).
-    #[cfg(not(feature = "gc-stress"))]
+    /// Under gc-stress, which collects at every allocation, 4,000 of
+    /// them, still many collections' worth: the 100,000 take 140 s
+    /// there, a quarter of that build's whole run.
     #[test]
     fn a_hundred_thousand_evals_keep_the_units_flat() {
-        let (text, live, all) =
-            run("var n = 0; for (var i = 0; i < 100000; i++) n += eval('(' + i + ' & 1)'); n");
-        assert_eq!(text, "50000");
+        let evals = if cfg!(feature = "gc-stress") {
+            4_000
+        } else {
+            100_000
+        };
+        let (text, live, all) = run(&format!(
+            "var n = 0; for (var i = 0; i < {evals}; i++) n += eval('(' + i + ' & 1)'); n"
+        ));
+        assert_eq!(text, (evals / 2).to_string());
         assert!(live <= 2, "{live} live units");
         assert!(all <= super::INSTALLS_PER_COLLECTION + 1, "{all} slots");
     }

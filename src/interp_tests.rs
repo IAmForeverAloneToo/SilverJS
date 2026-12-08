@@ -517,3 +517,60 @@ fn building_under_collection_keeps_every_unit() {
     };
     assert_eq!(run_in(&mut agent, src), expected);
 }
+
+#[test]
+fn a_loop_of_continues_is_interrupted() {
+    // `continue` to a loop's head jumps back, and charges the step budget
+    // as the loop's own jump does: each of these ends at the hook's word.
+    for src in [
+        "var i = 0; while (true) { i++; continue; }",
+        "var i = 0; outer: while (true) { while (true) { i++; continue outer; } }",
+        "var i = 0; for (;;) { if (i++ >= 0) continue; }",
+        "var i = 0; do { i++; continue; } while (true)",
+        "function* g() { while (true) { i++; continue; } } var i = 0; g().next()",
+    ] {
+        let mut agent = Agent::new(AgentOptions::default());
+        let mut calls = 0;
+        agent.set_interrupt(Some(Box::new(move || {
+            calls += 1;
+            calls > 3
+        })));
+        assert_eq!(run_in(&mut agent, src), "terminated", "{src}");
+        agent.set_interrupt(None);
+        assert_eq!(run_in(&mut agent, "i > 0"), "true", "{src}");
+    }
+}
+
+#[test]
+fn a_large_frame_charges_the_budget() {
+    // J5.7b: a frame's registers are filled as it starts, and charged as
+    // steps (one for every 64): a function of a unit read from bytes may
+    // say it needs nearly all the stack, and called in a loop must ask
+    // the interrupt hook as often as the work it does, not once in ten
+    // thousand calls.
+    let mut unit = crate::compiler::compile(
+        "var n = 0; function f() { n++; } while (true) f();",
+        crate::parser::Goal::Script,
+    )
+    .expect("it compiles");
+    // The stack's bound, less room for the script's own frame.
+    unit.functions[1].register_count = (crate::interp::MAX_STACK_SLOTS - 64) as u32;
+    assert!(unit.validate().is_ok());
+    let compiled = crate::embed::Compiled(std::sync::Arc::new(unit));
+    let mut agent = Agent::new(AgentOptions::default());
+    let mut calls = 0;
+    agent.set_interrupt(Some(Box::new(move || {
+        calls += 1;
+        calls > 3
+    })));
+    agent.scope(|scope| {
+        assert!(matches!(
+            scope.run_compiled(&compiled, "https://example.com/x.js"),
+            crate::Classic::Terminated
+        ));
+    });
+    agent.set_interrupt(None);
+    // Each call reached the hook, the fourth ending the run as it began:
+    // three calls ran, not thousands.
+    assert_eq!(run_in(&mut agent, "n"), "3");
+}

@@ -40,6 +40,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "silverjs_bytecode"
+path = "fuzz_targets/silverjs_bytecode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "silverjs_run"
 path = "fuzz_targets/silverjs_run.rs"
 test = false
