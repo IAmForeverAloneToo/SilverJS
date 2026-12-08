@@ -301,6 +301,50 @@ fn write_units(data: &mut Data, at: usize, units: &[u16]) -> usize {
     copied
 }
 
+/// Copies `bytes`, Latin-1 units, into `data` at `at` (J6.0): one slice
+/// copy into Latin-1, widened a unit at a time only into UTF-16.
+fn write_latin1(data: &mut Data, at: usize, bytes: &[u8]) -> usize {
+    match data {
+        Data::Latin1(v) => {
+            if let Some(dst) = v.get_mut(at..at + bytes.len()) {
+                dst.copy_from_slice(bytes);
+            }
+            bytes.len()
+        }
+        Data::Utf16(v) => {
+            if let Some(dst) = v.get_mut(at..at + bytes.len()) {
+                for (d, &b) in dst.iter_mut().zip(bytes) {
+                    *d = u16::from(b);
+                }
+            }
+            bytes.len() * 2
+        }
+    }
+}
+
+/// Copies the string `from`'s units into `data` at `at`, read where they
+/// lie (J6.0): not collected into a vector first. `from` may not be a
+/// window of `data`'s own buffer.
+fn write_cell(data: &mut Data, at: usize, from: &StringCell) -> usize {
+    match &from.units {
+        Units::Latin1(b) => write_latin1(data, at, b),
+        Units::Utf16(u) => write_units(data, at, u),
+        Units::Window { buffer, start, end } => {
+            let buf = buffer.borrow();
+            let from_at = usize::try_from(start - buf.origin).unwrap_or(0);
+            let len = usize::try_from(end - start).unwrap_or(0);
+            match &buf.data {
+                Data::Latin1(v) => {
+                    write_latin1(data, at, v.get(from_at..from_at + len).unwrap_or(&[]))
+                }
+                Data::Utf16(v) => {
+                    write_units(data, at, v.get(from_at..from_at + len).unwrap_or(&[]))
+                }
+            }
+        }
+    }
+}
+
 /// Grows `buffer` to hold `before` more units in front of its origin's
 /// used range and `after` more behind it, doubling (the bytes copied).
 fn grow(buffer: &mut Buffer, before: usize, after: usize) -> usize {
@@ -418,8 +462,9 @@ pub(crate) fn concat_window(
     } else {
         Data::Utf16(vec![0u16; room])
     };
-    let mut copied = write_units(&mut data, 0, &a.to_units());
-    copied += write_units(&mut data, la, &b.to_units());
+    // Neither is a window of this new buffer: each read where it lies.
+    let mut copied = write_cell(&mut data, 0, a);
+    copied += write_cell(&mut data, la, b);
     let end = isize::try_from(total).unwrap_or(0);
     let buffer = Rc::new(RefCell::new(Buffer {
         data,
@@ -776,6 +821,46 @@ mod tests {
             atoms.key_of(&StringCell::from_str("4294967294")),
             PropertyKey::Index(4_294_967_294)
         );
+    }
+
+    /// J6.0: a concatenation into a new buffer copies each side from
+    /// where it lies, whatever the forms: a narrow or wide window no
+    /// longer at its buffer's end (as `p + "y"` after `p + "x"`), then a
+    /// narrow or a wide string after it, and a flat one before.
+    #[test]
+    fn a_concatenation_into_a_new_buffer_copies_each_form() {
+        for (head, tail) in [
+            ("w", "y"),
+            ("w", "\u{3b1}"),
+            ("\u{3b2}", "y"),
+            ("\u{3b2}", "\u{3b1}"),
+        ] {
+            let a = StringCell::from_str(&head.repeat(BUFFER_FROM));
+            let b = StringCell::from_str(&"v".repeat(BUFFER_FROM));
+            let (p, ..) = concat_window(&a, &b);
+            // p + "x" takes the room after p: p + tail cannot.
+            let (px, ..) = concat_window(&p, &StringCell::from_str("x"));
+            let (pt, ..) = concat_window(&p, &StringCell::from_str(tail));
+            let (tp, ..) = concat_window(&StringCell::from_str(tail), &p);
+            let text = p.to_text();
+            assert_eq!(px.to_text(), format!("{text}x"));
+            assert_eq!(pt.to_text(), format!("{text}{tail}"), "{head} {tail}");
+            assert_eq!(tp.to_text(), format!("{tail}{text}"), "{head} {tail}");
+            assert!(matches!(pt.units, Units::Window { .. }));
+            // A window grown in front of its buffer's origin, read from
+            // its own offset in the buffer.
+            let (zp, ..) = concat_window(&StringCell::from_str("z"), &p);
+            let _ = concat_window(&zp, &StringCell::from_str("x"));
+            let (zpt, ..) = concat_window(&zp, &StringCell::from_str(tail));
+            assert_eq!(zpt.to_text(), format!("z{text}{tail}"), "{head} {tail}");
+        }
+        // A narrow string into a narrow buffer, and narrow into wide.
+        let mut narrow = Data::Latin1(vec![0; 4]);
+        assert_eq!(write_cell(&mut narrow, 1, &StringCell::from_str("ab")), 2);
+        assert!(matches!(&narrow, Data::Latin1(v) if v.as_slice() == b"\0ab\0"));
+        let mut wide = Data::Utf16(vec![0; 3]);
+        assert_eq!(write_cell(&mut wide, 0, &StringCell::from_str("ab")), 4);
+        assert!(matches!(&wide, Data::Utf16(v) if v.as_slice() == [0x61, 0x62, 0]));
     }
 
     /// J5.7c: names that share a hash are each their own atom, found again
