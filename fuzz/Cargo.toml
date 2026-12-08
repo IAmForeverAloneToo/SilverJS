@@ -68,6 +68,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "silverjs_shapes"
+path = "fuzz_targets/silverjs_shapes.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "silverjs_buffers"
 path = "fuzz_targets/silverjs_buffers.rs"
 test = false

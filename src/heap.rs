@@ -18,6 +18,7 @@
 
 pub(crate) use crate::internal::InternalCell;
 pub(crate) use crate::object::ObjectCell;
+use crate::shape::{MIN_SHAPES_COLLECTED, ROOT, Shapes};
 pub(crate) use crate::string::StringCell;
 use crate::string::{Atoms, BUFFER_FROM, PropertyKey, Shared, Units, concat_window};
 use crate::table::Strength;
@@ -365,6 +366,8 @@ pub(crate) const DESCRIPTOR_FIELDS: [&str; 6] = [
 /// The heap of one agent.
 pub(crate) struct Heap {
     pub(crate) objects: Arena<ObjectCell>,
+    /// The objects' shapes (J6a).
+    pub(crate) shapes: Shapes,
     pub(crate) strings: Arena<StringCell>,
     pub(crate) symbols: Arena<SymbolCell>,
     pub(crate) internals: Arena<InternalCell>,
@@ -398,6 +401,7 @@ impl Heap {
             DESCRIPTOR_FIELDS.map(|name| PropertyKey::Atom(atoms.intern_str(name)));
         Heap {
             objects: Arena::new(),
+            shapes: Shapes::new(),
             strings: Arena::new(),
             symbols: Arena::new(),
             bigints: Arena::new(),
@@ -419,6 +423,7 @@ impl Heap {
             + self.symbols.bytes()
             + self.internals.bytes()
             + self.bigints.bytes()
+            + self.shapes.arena.bytes()
             + self.atoms.bytes()
     }
 
@@ -433,6 +438,7 @@ impl Heap {
                 + self.symbols.committed()
                 + self.internals.committed()
                 + self.bigints.committed()
+                + self.shapes.arena.committed()
                 + self.atoms.bytes(),
             collections: self.collections,
         }
@@ -586,13 +592,35 @@ impl Heap {
     /// Marks everything reachable from `roots`, with a stack of its own,
     /// then leaves the unmarked cells to the arenas' lazy sweeps.
     pub(crate) fn collect(&mut self, roots: impl IntoIterator<Item = Value>) {
+        self.collect_with(roots, true);
+    }
+
+    /// A collection the heap's growth asked for: its shapes collected
+    /// only once they have grown enough (always under gc-stress); else
+    /// every shape is kept, and only the symbols shapes hold as keys
+    /// are marked.
+    pub(crate) fn collect_grown(&mut self, roots: impl IntoIterator<Item = Value>) {
+        let shapes =
+            cfg!(feature = "gc-stress") || self.shapes.arena.len() >= self.shapes.collect_at;
+        self.collect_with(roots, shapes);
+    }
+
+    fn collect_with(&mut self, roots: impl IntoIterator<Item = Value>, shapes: bool) {
         self.objects.begin_collection();
+        self.shapes.marking = shapes;
+        if self.shapes.marking {
+            self.shapes.arena.begin_collection();
+            self.shapes.arena.keep(ROOT);
+        }
         self.strings.begin_collection();
         self.symbols.begin_collection();
         self.internals.begin_collection();
         self.bigints.begin_collection();
         let mut stack: Vec<Value> = roots.into_iter().collect();
         stack.extend(self.unit_strings.values());
+        if !self.shapes.marking {
+            stack.extend(self.shapes.symbol_keys());
+        }
         let mut weak = Vec::new();
         self.mark(&mut stack, &mut weak);
         // Ephemerons: a weak table's value lives while its key does, to a
@@ -615,16 +643,43 @@ impl Heap {
             self.mark(&mut stack, &mut weak);
         }
         self.clear_weak(&weak);
+        if self.shapes.marking {
+            self.clear_transitions();
+        }
         if cfg!(any(debug_assertions, feature = "gc-stress")) {
             self.verify();
         }
         self.compact_buffers();
         self.objects.end_collection();
+        if self.shapes.marking {
+            self.shapes.arena.end_collection();
+            self.shapes.marking = false;
+            self.shapes.collect_at = (2 * self.shapes.arena.len()).max(MIN_SHAPES_COLLECTED);
+        }
         self.strings.end_collection();
         self.symbols.end_collection();
         self.internals.end_collection();
         self.bigints.end_collection();
         self.collections += 1;
+    }
+
+    /// Drops every kept shape's transitions to shapes not kept: those
+    /// are swept, and their slots reused. And forgets them among the
+    /// shapes keyed by a symbol.
+    fn clear_transitions(&mut self) {
+        let Arena { slots, marks, .. } = &mut self.shapes.arena;
+        let kept = |i: usize| {
+            let (word, mask) = bit(i);
+            marks.get(word).is_some_and(|w| w & mask != 0)
+        };
+        for (i, slot) in slots.iter_mut().enumerate() {
+            if kept(i)
+                && let Some(cell) = slot.cell.as_mut()
+            {
+                cell.retain_children(|child| kept(child as usize));
+            }
+        }
+        self.shapes.symbol_keyed.retain(|&s| kept(s as usize));
     }
 
     /// Clears the weak tables' entries whose keys died: a registry's
@@ -691,6 +746,17 @@ impl Heap {
                         && let Some(cell) = self.objects.get_raw(i)
                     {
                         cell.trace(stack);
+                        // Its shape and the shapes before it, up to one
+                        // kept already, and their keys' symbols, when the
+                        // shapes are collected.
+                        let mut at = cell.shape().filter(|_| self.shapes.marking);
+                        while let Some(s) = at
+                            && self.shapes.arena.keep(s)
+                            && let Some(shape) = self.shapes.arena.get_raw(s)
+                        {
+                            shape.trace(stack);
+                            at = shape.parent();
+                        }
                     }
                 }
                 Some((RefKind::String, i)) => {

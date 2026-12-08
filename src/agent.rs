@@ -235,8 +235,14 @@ impl Agent {
     }
 
     /// A collection now: the roots are the handle stack and the strong
-    /// entries of the root table.
+    /// entries of the root table. It collects the shapes too.
     pub fn collect(&mut self) {
+        self.collect_roots(true);
+    }
+
+    /// A collection; `full`: the shapes' too, else as the heap's growth
+    /// asks for them (J6a).
+    fn collect_roots(&mut self, full: bool) {
         let strong = self
             .roots
             .iter()
@@ -251,7 +257,11 @@ impl Agent {
             .chain(self.vm.roots())
             .chain(std::iter::once(self.thrown.0))
             .collect();
-        self.heap.collect(roots);
+        if full {
+            self.heap.collect(roots);
+        } else {
+            self.heap.collect_grown(roots);
+        }
         // The units nothing refers to any more (the cells left are the
         // live ones).
         self.vm.installs = 0;
@@ -297,7 +307,9 @@ impl Agent {
         let grown = wanted > self.next_collection && self.held_until.is_none();
         if stressed || grown || wanted > self.limit {
             self.stress_count = 0;
-            self.collect();
+            // Under stress or at the limit, everything; for growth, the
+            // shapes as they have grown.
+            self.collect_roots(stressed || wanted > self.limit);
             // The next collection waits for growth past this request too:
             // a request over half the live heap must not collect again
             // at every allocation.

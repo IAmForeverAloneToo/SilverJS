@@ -1,14 +1,23 @@
-//! Objects (docs/design.md section 1.3), in dictionary mode: shapes and
-//! inline caches are J6's. The ordinary internal methods (ECMA-262
-//! section 10.1) and the Array exotic object's `length` (section 10.4.2).
+//! Objects (docs/design.md section 1.3): the ordinary internal methods
+//! (ECMA-262 section 10.1) and the Array exotic object's `length`
+//! (section 10.4.2).
 //!
-//! An object cell is small: its prototype, a vector of named properties
-//! (key, value, attributes: 24 bytes each), and a box of what few objects
-//! need (indexed elements, accessor pairs, a hash index once the
-//! properties are many, an array's length). Indexed properties live in
-//! the elements: packed, holey (the hole marks a missing one) or sparse
-//! (a sorted map, for arrays mostly holes and for elements with other
-//! than the default attributes).
+//! An object cell is small: its prototype, its shape ([`crate::shape`],
+//! J6a), the values of its named properties slot by slot (the first
+//! [`INLINE`] in the cell, the rest in a vector), and a box of what few
+//! objects need (indexed elements, accessor pairs, an array's length).
+//! The shape holds the keys and their attributes, shared by every object
+//! given the same keys in the same order.
+//!
+//! An object leaves its shape for dictionary mode, for good, when it
+//! has more than [`SHAPED_UP_TO`] named properties, when it loses one
+//! that is not the last it gained, or when one's attributes change:
+//! then its box holds its named properties (key, value, attributes) and,
+//! once they are many, a hash index, as every object did before J6a.
+//!
+//! Indexed properties live in the elements: packed, holey (the hole
+//! marks a missing one) or sparse (a sorted map, for arrays mostly holes
+//! and for elements with other than the default attributes).
 //!
 //! `[[Get]]` and `[[Set]]` do not call accessors: they return the getter
 //! or setter for the caller (the interpreter, J2.4) to call, so that
@@ -18,6 +27,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::heap::{Heap, Trace};
 use crate::internal::InternalCell;
+use crate::shape::{ROOT, Shapes};
 use crate::string::PropertyKey;
 use crate::value::{RefKind, Value};
 
@@ -29,8 +39,15 @@ const ACCESSOR: u8 = 8;
 /// Writable, enumerable and configurable: what a plain assignment makes.
 pub(crate) const DEFAULT: u8 = WRITABLE | ENUMERABLE | CONFIGURABLE;
 
-/// Past this many named properties an object keeps a hash index.
+/// Past this many named properties an object in dictionary mode keeps
+/// a hash index.
 const INDEXED_PAST: usize = 8;
+/// The slots an object holds in its cell; the rest are in a vector.
+pub(crate) const INLINE: usize = 4;
+/// Past this many named properties an object goes to dictionary mode.
+const SHAPED_UP_TO: u32 = 64;
+/// An object's shape in dictionary mode.
+const DICT: u32 = u32::MAX;
 /// A holey array whose gap would pass this many holes goes sparse.
 const SPARSE_GAP: usize = 1024;
 
@@ -74,11 +91,45 @@ pub(crate) enum Callable {
     Proxy,
 }
 
+/// An object's named properties in dictionary mode: its entries, and
+/// past [`INDEXED_PAST`] of them a hash index.
+#[derive(Debug, Clone, Default)]
+struct Dict {
+    entries: Vec<Entry>,
+    index: Option<HashMap<PropertyKey, u32>>,
+}
+
+impl Dict {
+    fn position(&self, key: PropertyKey) -> Option<usize> {
+        match &self.index {
+            Some(index) => index.get(&key).map(|&i| i as usize),
+            None => self.entries.iter().position(|e| e.key == key),
+        }
+    }
+
+    fn reindex(&mut self) {
+        self.index = (self.entries.len() > INDEXED_PAST).then(|| {
+            self.entries
+                .iter()
+                .enumerate()
+                .map(|(i, e)| (e.key, u32::try_from(i).unwrap_or(u32::MAX)))
+                .collect()
+        });
+    }
+
+    fn bytes(&self) -> usize {
+        std::mem::size_of::<Dict>()
+            + self.entries.capacity() * std::mem::size_of::<Entry>()
+            + self.index.as_ref().map_or(0, |m| m.capacity() * 24)
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Extra {
     elements: Elements,
     accessors: Vec<Accessor>,
-    index: Option<HashMap<PropertyKey, u32>>,
+    /// In dictionary mode, the named properties.
+    dict: Option<Box<Dict>>,
     /// An array's length, and whether `length` is writable.
     length: u32,
     length_writable: bool,
@@ -96,7 +147,7 @@ impl Default for Extra {
         Extra {
             elements: Elements::Packed(Vec::new()),
             accessors: Vec::new(),
-            index: None,
+            dict: None,
             length: 0,
             length_writable: true,
             function: None,
@@ -211,10 +262,27 @@ pub(crate) enum ObjectKind {
 #[derive(Debug, Clone)]
 pub(crate) struct ObjectCell {
     proto: Value,
-    props: Vec<Entry>,
-    extra: Option<Box<Extra>>,
+    /// Its shape, or [`DICT`] in dictionary mode.
+    shape: u32,
     kind: ObjectKind,
     extensible: bool,
+    /// How many of its inline slots hold a property: those alone are
+    /// marked.
+    inline_used: u8,
+    /// Its named properties' values by slot: the first [`INLINE`] here,
+    /// the rest in `spill`. An accessor's slot holds the index of its
+    /// pair.
+    inline: [Value; INLINE],
+    spill: Vec<Value>,
+    extra: Option<Box<Extra>>,
+}
+
+/// Where an own named property is: a slot of a shaped object, or an
+/// entry of one in dictionary mode; and its attributes.
+#[derive(Debug, Clone, Copy)]
+enum Named {
+    Slot(usize, u8),
+    Entry(usize, u8),
 }
 
 /// A property as its object holds it (section 6.2.6's fully populated
@@ -325,10 +393,13 @@ impl ObjectCell {
     pub(crate) fn new(proto: Value, kind: ObjectKind) -> ObjectCell {
         ObjectCell {
             proto,
-            props: Vec::new(),
-            extra: (kind == ObjectKind::Array).then(Box::default),
+            shape: ROOT,
             kind,
             extensible: true,
+            inline_used: 0,
+            inline: [Value::UNDEFINED; INLINE],
+            spill: Vec::new(),
+            extra: (kind == ObjectKind::Array).then(Box::default),
         }
     }
 
@@ -392,25 +463,95 @@ impl ObjectCell {
         self.extra.get_or_insert_with(Box::default)
     }
 
-    fn find(&self, key: PropertyKey) -> Option<usize> {
-        if let Some(index) = self.extra.as_ref().and_then(|e| e.index.as_ref()) {
-            return index.get(&key).map(|&i| i as usize);
-        }
-        self.props.iter().position(|e| e.key == key)
+    /// Its shape, unless it is in dictionary mode.
+    pub(crate) fn shape(&self) -> Option<u32> {
+        (self.shape != DICT).then_some(self.shape)
     }
 
-    fn reindex(&mut self) {
-        if self.props.len() > INDEXED_PAST {
-            let index = self
-                .props
-                .iter()
-                .enumerate()
-                .map(|(i, e)| (e.key, u32::try_from(i).unwrap_or(u32::MAX)))
-                .collect();
-            self.extra_mut().index = Some(index);
-        } else if let Some(extra) = self.extra.as_mut() {
-            extra.index = None;
+    fn dict(&self) -> &[Entry] {
+        self.extra
+            .as_ref()
+            .and_then(|e| e.dict.as_deref())
+            .map_or(&[], |d| &d.entries)
+    }
+
+    /// Where the own named property `key` is.
+    fn find(&self, shapes: &Shapes, key: PropertyKey) -> Option<Named> {
+        if self.shape != DICT {
+            let (slot, flags) = shapes.lookup(self.shape, key)?;
+            return Some(Named::Slot(slot as usize, flags));
         }
+        let dict = self.extra.as_ref()?.dict.as_deref()?;
+        let at = dict.position(key)?;
+        Some(Named::Entry(at, dict.entries.get(at)?.flags))
+    }
+
+    fn slot(&self, i: usize) -> Value {
+        match i.checked_sub(INLINE) {
+            None => self.inline.get(i).copied(),
+            Some(j) => self.spill.get(j).copied(),
+        }
+        .unwrap_or(Value::UNDEFINED)
+    }
+
+    fn slot_mut(&mut self, i: usize) -> Option<&mut Value> {
+        match i.checked_sub(INLINE) {
+            None => self.inline.get_mut(i),
+            Some(j) => self.spill.get_mut(j),
+        }
+    }
+
+    /// The value (or accessor pair's index) and attributes at `at`.
+    fn named(&self, at: Named) -> (Value, u8) {
+        match at {
+            Named::Slot(i, flags) => (self.slot(i), flags),
+            Named::Entry(i, flags) => (
+                self.dict().get(i).map_or(Value::UNDEFINED, |e| e.value),
+                flags,
+            ),
+        }
+    }
+
+    fn named_value_mut(&mut self, at: Named) -> Option<&mut Value> {
+        match at {
+            Named::Slot(i, _) => self.slot_mut(i),
+            Named::Entry(i, _) => self
+                .extra
+                .as_mut()?
+                .dict
+                .as_mut()?
+                .entries
+                .get_mut(i)
+                .map(|e| &mut e.value),
+        }
+    }
+
+    /// Leaves its shape for dictionary mode, its properties in the order
+    /// they were added.
+    fn enter_dict(&mut self, shapes: &Shapes) {
+        if self.shape == DICT {
+            return;
+        }
+        let entries: Vec<Entry> = shapes
+            .keys(self.shape)
+            .into_iter()
+            .enumerate()
+            .map(|(i, (key, flags))| Entry {
+                key,
+                value: self.slot(i),
+                flags,
+            })
+            .collect();
+        self.shape = DICT;
+        self.inline_used = 0;
+        self.inline = [Value::UNDEFINED; INLINE];
+        self.spill = Vec::new();
+        let mut dict = Dict {
+            entries,
+            index: None,
+        };
+        dict.reindex();
+        self.extra_mut().dict = Some(Box::new(dict));
     }
 
     fn accessor(&self, slot: Value) -> Accessor {
@@ -464,7 +605,7 @@ impl ObjectCell {
     /// one: what `[[Set]]` comes to when the receiver holds the property
     /// itself, without its general path. False, and nothing written,
     /// otherwise.
-    fn write_own(&mut self, key: PropertyKey, value: Value) -> bool {
+    fn write_own(&mut self, shapes: &Shapes, key: PropertyKey, value: Value) -> bool {
         match key {
             PropertyKey::Index(i) => match self.extra.as_mut().map(|e| &mut e.elements) {
                 Some(Elements::Packed(v) | Elements::Holey(v)) => match v.get_mut(i as usize) {
@@ -483,10 +624,17 @@ impl ObjectCell {
                 },
                 None => false,
             },
-            _ => match self.find(key).and_then(|at| self.props.get_mut(at)) {
-                Some(e) if e.flags & (WRITABLE | ACCESSOR) == WRITABLE => {
-                    e.value = value;
-                    true
+            _ => match self.find(shapes, key) {
+                Some(at @ (Named::Slot(_, flags) | Named::Entry(_, flags)))
+                    if flags & (WRITABLE | ACCESSOR) == WRITABLE =>
+                {
+                    match self.named_value_mut(at) {
+                        Some(slot) => {
+                            *slot = value;
+                            true
+                        }
+                        None => false,
+                    }
                 }
                 _ => false,
             },
@@ -494,17 +642,12 @@ impl ObjectCell {
     }
 
     /// `[[GetOwnProperty]]` (section 10.1.5).
-    pub(crate) fn own_property(&self, key: PropertyKey) -> Option<OwnProperty> {
-        match key {
-            PropertyKey::Index(i) => {
-                let (value, flags) = self.element(i)?;
-                Some(self.to_property(value, flags))
-            }
-            _ => {
-                let entry = self.props.get(self.find(key)?)?;
-                Some(self.to_property(entry.value, entry.flags))
-            }
-        }
+    pub(crate) fn own_property(&self, shapes: &Shapes, key: PropertyKey) -> Option<OwnProperty> {
+        let (value, flags) = match key {
+            PropertyKey::Index(i) => self.element(i)?,
+            _ => self.named(self.find(shapes, key)?),
+        };
+        Some(self.to_property(value, flags))
     }
 
     /// An array's own `length` property.
@@ -598,7 +741,7 @@ impl ObjectCell {
     }
 
     /// Writes `prop` as the own property `key`, replacing any.
-    fn put(&mut self, key: PropertyKey, prop: OwnProperty) {
+    fn put(&mut self, shapes: &mut Shapes, key: PropertyKey, prop: OwnProperty) {
         let (value, flags) = match prop {
             OwnProperty::Data {
                 value,
@@ -620,10 +763,7 @@ impl ObjectCell {
                 // An accessor redefined keeps its pair's slot.
                 let existing = match key {
                     PropertyKey::Index(i) => self.element(i),
-                    _ => self
-                        .find(key)
-                        .and_then(|at| self.props.get(at))
-                        .map(|e| (e.value, e.flags)),
+                    _ => self.find(shapes, key).map(|at| self.named(at)),
                 };
                 let slot = match existing {
                     Some((slot, flags)) if flags & ACCESSOR != 0 => {
@@ -643,50 +783,114 @@ impl ObjectCell {
                 )
             }
         };
-        match key {
-            PropertyKey::Index(i) => self.put_element_flags(i, value, flags),
-            _ => match self.find(key) {
-                Some(at) => {
-                    if let Some(entry) = self.props.get_mut(at) {
-                        entry.value = value;
-                        entry.flags = flags;
+        if let PropertyKey::Index(i) = key {
+            self.put_element_flags(i, value, flags);
+            return;
+        }
+        match self.find(shapes, key) {
+            // The same attributes: the value written where it is.
+            Some(at @ (Named::Slot(_, was) | Named::Entry(_, was))) if was == flags => {
+                if let Some(slot) = self.named_value_mut(at) {
+                    *slot = value;
+                }
+            }
+            Some(Named::Slot(..)) => {
+                // Attributes changed: dictionary mode, for good.
+                self.enter_dict(shapes);
+                self.put_entry(key, value, flags);
+            }
+            Some(Named::Entry(..)) => self.put_entry(key, value, flags),
+            None if self.shape != DICT && shapes.count(self.shape) < SHAPED_UP_TO => {
+                let slot = shapes.count(self.shape) as usize;
+                self.shape = shapes.transition(self.shape, key, flags);
+                if slot < INLINE {
+                    self.inline_used = u8::try_from(slot + 1).unwrap_or(0);
+                }
+                match self.slot_mut(slot) {
+                    Some(v) => *v = value,
+                    None => {
+                        // Capacity 1, 2, 4, 8...: a Vec's own first
+                        // growth reserves four values, more than most
+                        // objects past their inline slots want.
+                        if self.spill.len() == self.spill.capacity() {
+                            self.spill.reserve_exact(self.spill.len().max(1));
+                        }
+                        self.spill.push(value);
                     }
                 }
-                None => {
-                    // Capacity 1, 2, 4, 8...: a Vec's own first growth
-                    // reserves four entries (96 bytes), more than most
-                    // objects' two or three properties want.
-                    if self.props.len() == self.props.capacity() {
-                        self.props.reserve_exact(self.props.len().max(1));
-                    }
-                    self.props.push(Entry { key, value, flags });
-                    if let Some(index) = self.extra.as_mut().and_then(|e| e.index.as_mut()) {
-                        index.insert(key, u32::try_from(self.props.len() - 1).unwrap_or(0));
-                    } else if self.props.len() > INDEXED_PAST {
-                        self.reindex();
-                    }
-                }
-            },
+            }
+            None => {
+                self.enter_dict(shapes);
+                self.put_entry(key, value, flags);
+            }
+        }
+    }
+
+    /// In dictionary mode, writes the entry `key`, adding it if there is
+    /// none.
+    fn put_entry(&mut self, key: PropertyKey, value: Value, flags: u8) {
+        let dict = self.extra_mut().dict.get_or_insert_with(Box::default);
+        if let Some(entry) = dict.position(key).and_then(|at| dict.entries.get_mut(at)) {
+            entry.value = value;
+            entry.flags = flags;
+            return;
+        }
+        dict.entries.push(Entry { key, value, flags });
+        let len = dict.entries.len();
+        if let Some(index) = dict.index.as_mut() {
+            index.insert(key, u32::try_from(len - 1).unwrap_or(0));
+        } else if len > INDEXED_PAST {
+            dict.reindex();
         }
     }
 
     /// Removes the own property `key`.
-    fn remove(&mut self, key: PropertyKey) {
-        match key {
-            PropertyKey::Index(i) => self.remove_element(i),
-            _ => {
-                if let Some(at) = self.find(key) {
-                    self.props.remove(at);
-                    self.reindex();
+    fn remove(&mut self, shapes: &mut Shapes, key: PropertyKey) {
+        if let PropertyKey::Index(i) = key {
+            self.remove_element(i);
+            return;
+        }
+        match self.find(shapes, key) {
+            Some(Named::Slot(slot, _)) => {
+                let last = shapes
+                    .get(self.shape)
+                    .and_then(|s| Some((s.last()?.0, s.parent()?)));
+                match last {
+                    // The last key it gained: back to the shape before.
+                    Some((k, parent)) if k == key => {
+                        self.shape = parent;
+                        if slot >= INLINE {
+                            self.spill.pop();
+                        } else if let Some(v) = self.inline.get_mut(slot) {
+                            *v = Value::UNDEFINED;
+                            self.inline_used = u8::try_from(slot).unwrap_or(0);
+                        }
+                    }
+                    _ => {
+                        self.enter_dict(shapes);
+                        self.remove_entry(key);
+                    }
                 }
             }
+            Some(Named::Entry(..)) => self.remove_entry(key),
+            None => {}
+        }
+    }
+
+    fn remove_entry(&mut self, key: PropertyKey) {
+        let Some(dict) = self.extra.as_mut().and_then(|e| e.dict.as_mut()) else {
+            return;
+        };
+        if let Some(at) = dict.entries.iter().position(|e| e.key == key) {
+            dict.entries.remove(at);
+            dict.reindex();
         }
     }
 
     /// `[[OwnPropertyKeys]]` (section 10.1.11): indices ascending, then
     /// names and then symbols, each in creation order; and an array's
     /// `length`, as `length_key`.
-    pub(crate) fn own_keys(&self, length_key: PropertyKey) -> Vec<PropertyKey> {
+    pub(crate) fn own_keys(&self, shapes: &Shapes, length_key: PropertyKey) -> Vec<PropertyKey> {
         let mut keys = Vec::new();
         if let Some(extra) = &self.extra {
             match &extra.elements {
@@ -702,18 +906,17 @@ impl ObjectCell {
         if self.kind == ObjectKind::Array {
             keys.push(length_key);
         }
-        keys.extend(
-            self.props
-                .iter()
-                .filter(|e| matches!(e.key, PropertyKey::Atom(_)))
-                .map(|e| e.key),
-        );
-        keys.extend(
-            self.props
-                .iter()
-                .filter(|e| matches!(e.key, PropertyKey::Symbol(_)))
-                .map(|e| e.key),
-        );
+        let named: Vec<PropertyKey> = if self.shape == DICT {
+            self.dict().iter().map(|e| e.key).collect()
+        } else {
+            shapes
+                .keys(self.shape)
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect()
+        };
+        keys.extend(named.iter().filter(|k| matches!(k, PropertyKey::Atom(_))));
+        keys.extend(named.iter().filter(|k| matches!(k, PropertyKey::Symbol(_))));
         keys
     }
 
@@ -741,15 +944,24 @@ impl ObjectCell {
 impl Trace for ObjectCell {
     fn trace(&self, out: &mut Vec<Value>) {
         out.push(self.proto);
-        for e in &self.props {
-            if e.flags & ACCESSOR == 0 {
-                out.push(e.value);
-            }
-            if let PropertyKey::Symbol(s) = e.key {
-                out.push(Value::reference(RefKind::Symbol, s));
-            }
-        }
+        // Every slot in use: an accessor's holds its pair's index, an int,
+        // which marks nothing. Its keys are its shape's, which the heap
+        // marks.
+        out.extend_from_slice(
+            self.inline
+                .get(..usize::from(self.inline_used))
+                .unwrap_or(&[]),
+        );
+        out.extend_from_slice(&self.spill);
         if let Some(extra) = &self.extra {
+            for e in extra.dict.iter().flat_map(|d| &d.entries) {
+                if e.flags & ACCESSOR == 0 {
+                    out.push(e.value);
+                }
+                if let PropertyKey::Symbol(s) = e.key {
+                    out.push(Value::reference(RefKind::Symbol, s));
+                }
+            }
             if let Some(Callable::Code { env, .. }) = extra.function {
                 out.push(env);
             }
@@ -770,7 +982,7 @@ impl Trace for ObjectCell {
     }
 
     fn extra_bytes(&self) -> usize {
-        let props = self.props.capacity() * std::mem::size_of::<Entry>();
+        let props = self.spill.capacity() * std::mem::size_of::<Value>();
         let extra = self.extra.as_ref().map_or(0, |e| {
             let elements = match &e.elements {
                 Elements::Packed(v) | Elements::Holey(v) => v.capacity() * 8,
@@ -779,7 +991,7 @@ impl Trace for ObjectCell {
             std::mem::size_of::<Extra>()
                 + elements
                 + e.accessors.capacity() * std::mem::size_of::<Accessor>()
-                + e.index.as_ref().map_or(0, |m| m.capacity() * 24)
+                + e.dict.as_ref().map_or(0, |d| d.bytes())
                 + e.internal.capacity() * 8
         });
         props + extra
@@ -871,7 +1083,8 @@ impl Heap {
             enumerable: false,
             configurable: false,
         };
-        self.with_object(o, |c| c.put(key, prop)).is_some()
+        self.with_named(o, |c, shapes| c.put(shapes, key, prop))
+            .is_some()
     }
 
     /// Writes a private field `o` has.
@@ -882,7 +1095,22 @@ impl Heap {
             enumerable: false,
             configurable: false,
         };
-        self.with_object(o, |c| c.put(key, prop));
+        self.with_named(o, |c, shapes| c.put(shapes, key, prop));
+    }
+
+    /// Runs `f` on the object `o` and the agent's shapes, and keeps the
+    /// heap's count of its bytes right.
+    fn with_named<R>(
+        &mut self,
+        o: u32,
+        f: impl FnOnce(&mut ObjectCell, &mut Shapes) -> R,
+    ) -> Option<R> {
+        let cell = self.objects.get_mut(o)?;
+        let before = cell.extra_bytes();
+        let result = f(cell, &mut self.shapes);
+        let after = cell.extra_bytes();
+        self.objects.update_extra(before, after);
+        Some(result)
     }
 
     /// Runs `f` on the object `o` and keeps the heap's count of its
@@ -921,7 +1149,7 @@ impl Heap {
                 }
             }
             ObjectKind::Arguments => {
-                let mut p = cell.own_property(key)?;
+                let mut p = cell.own_property(&self.shapes, key)?;
                 if let (Some(v), OwnProperty::Data { value, .. }) = (self.mapped(cell, key), &mut p)
                 {
                     *value = v;
@@ -930,7 +1158,7 @@ impl Heap {
             }
             _ => {}
         }
-        cell.own_property(key)
+        cell.own_property(&self.shapes, key)
     }
 
     /// A `String` wrapper's own `length` and indices (section 10.4.3.5),
@@ -1099,7 +1327,7 @@ impl Heap {
                     configurable: desc.configurable.unwrap_or(false),
                 }
             };
-            self.with_object(o, |c| c.put(key, prop));
+            self.with_named(o, |c, shapes| c.put(shapes, key, prop));
             return true;
         };
         if desc.is_empty() {
@@ -1166,7 +1394,7 @@ impl Heap {
                 configurable,
             },
         };
-        self.with_object(o, |c| c.put(key, next));
+        self.with_named(o, |c, shapes| c.put(shapes, key, next));
         true
     }
 
@@ -1210,7 +1438,7 @@ impl Heap {
             }
             let removable = self
                 .object(o)
-                .and_then(|c| c.own_property(PropertyKey::Index(i)))
+                .and_then(|c| c.own_property(&self.shapes, PropertyKey::Index(i)))
                 .is_none_or(|p| p.configurable());
             if !removable {
                 self.with_object(o, |c| {
@@ -1287,11 +1515,12 @@ impl Heap {
     ) -> SetOutcome {
         // The receiver's own writable data property: written in place
         // (the count of its bytes is unchanged).
+        let shapes = &self.shapes;
         if receiver.as_object() == Some(o)
             && self
                 .objects
                 .get_mut(o)
-                .is_some_and(|c| c.kind != ObjectKind::Arguments && c.write_own(key, value))
+                .is_some_and(|c| c.kind != ObjectKind::Arguments && c.write_own(shapes, key, value))
         {
             return SetOutcome::Done(true);
         }
@@ -1381,7 +1610,7 @@ impl Heap {
                 if self.is_mapped(o, key) {
                     self.unmap(o, key);
                 }
-                self.with_object(o, |c| c.remove(key));
+                self.with_named(o, |c, shapes| c.remove(shapes, key));
                 true
             }
             Some(_) => false,
@@ -1392,7 +1621,7 @@ impl Heap {
         let Some(cell) = self.object(o) else {
             return Vec::new();
         };
-        let mut keys = cell.own_keys(self.length_key);
+        let mut keys = cell.own_keys(&self.shapes, self.length_key);
         // The engine's own symbol, and private names, are no keys a
         // script sees.
         keys.retain(|k| match *k {

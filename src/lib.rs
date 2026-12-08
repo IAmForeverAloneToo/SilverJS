@@ -34,6 +34,7 @@ mod number;
 mod object;
 pub mod parser;
 mod regexp;
+mod shape;
 mod source_units;
 mod stack;
 mod string;

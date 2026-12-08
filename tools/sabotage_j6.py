@@ -2,7 +2,10 @@
 cases added as it lands. J6.0: a concatenation into a new buffer copies
 each side where it lies (a window's offset in its buffer, Latin-1
 widened into UTF-16, a Latin-1 slice copied whole). Each break undoes
-one; a test must then fail. One break at a time, restored byte for byte.
+one; a test must then fail. J6a: shapes (a transition found by key and
+attributes, a property lost last going back to the shape before, a dead
+shape forgotten by its parent, keys in the order added, the slots past
+the inline ones). One break at a time, restored byte for byte.
 Prints which tests each break fails, then every one of those tests no
 break failed.
 
@@ -20,6 +23,9 @@ import sys
 
 root = sys.argv[1].replace(chr(92), '/').rstrip('/') + '/'
 S = 'src/string.rs'
+H = 'src/shape.rs'
+O = 'src/object.rs'
+P = 'src/heap.rs'
 # At most five cases a step, on the checks that guard correctness (the
 # lead, 2026-11-25).
 cases = [
@@ -31,6 +37,16 @@ cases = [
     # J6.0: a Latin-1 slice copied whole.
     (S, '                dst.copy_from_slice(bytes);\n            }\n            bytes.len()',
      '                dst.fill(0);\n            }\n            bytes.len()'),
+    # J6a: a transition found by its key and attributes both.
+    (H, '.find(|&&(k, f, _)| k == key && f == flags)', '.find(|&&(k, _, _)| k == key)'),
+    # J6a: the last property lost, its spilled slot goes with it.
+    (O, '                            self.spill.pop();\n', '                            self.spill.last();\n'),
+    # J6a: a dead shape forgotten by its parent.
+    (P, 'cell.retain_children(|child| kept(child as usize));', 'cell.retain_children(|_| true);'),
+    # J6a: keys in the order they were added.
+    (H, '        keys.reverse();\n', '\n'),
+    # J6a: a slot past the inline ones.
+    (O, 'Some(j) => self.spill.get(j).copied(),', 'Some(j) => self.spill.get(j + 1).copied(),'),
 ]
 
 env = dict(os.environ)
@@ -66,7 +82,7 @@ def locked(label, cmd, limit=None):
 
 
 # The test every case must fail.
-FILTERS = ('string::tests::',)
+FILTERS = ('string::tests::', 'shape::tests::')
 all_tests = set()
 failed_ever = set()
 r = subprocess.run(locked('silverjs sabotage j6 list', ['cargo', 'test', '-q', '--lib', '--', '--list']), cwd=root,
