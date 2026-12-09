@@ -15,8 +15,11 @@ use libfuzzer_sys::fuzz_target;
 use silverjs::agent::{Agent, AgentOptions, Outcome, PropertyDescriptor, Scope};
 use silverjs::{JsResult, Thrown};
 
-/// The interrupt hook's calls a run may take (each 10,000 steps).
-const BUDGET: u32 = 100;
+/// The interrupt hook's calls a run may take (each 10,000 steps): as few
+/// as `silverjs_gc`'s, since each input runs twice and these builds
+/// verify the heap at every collection. At 100, a loop making a string
+/// a step ran past heavy's 30 s an input (run 48256706057).
+const BUDGET: u32 = 8;
 const HEAP_LIMIT: usize = 64 << 20;
 
 fn install<'s>(scope: &mut Scope<'s>) -> JsResult<'s, ()> {
