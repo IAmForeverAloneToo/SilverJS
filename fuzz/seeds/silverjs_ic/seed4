@@ -1,0 +1,1 @@
+function P(a){this.a=a;this.b=a+1;this.c=a;this.d=a;this.e=a;this.f=a}var r=[],q={};function s(o,v){o.z=v;return o.z}for(var i=0;i<30;i++){r.push(new P(i).f,s(Object.create(q),i))}Object.defineProperty(q,'z',{set(v){r.push('set'+v)},configurable:true});s(Object.create(q),1);var n={};Object.preventExtensions(n);r.push(s(n,2));gc();r.push(s({},3));r.join()

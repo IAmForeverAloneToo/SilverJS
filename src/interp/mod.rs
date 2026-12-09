@@ -93,6 +93,9 @@ pub(crate) struct Installed {
     /// Each function's inline caches' feedback (J6b), made at the first
     /// write to one: this agent's, never the shared code's.
     pub feedback: Vec<Box<[ic::Ic]>>,
+    /// Its polymorphic sites' entries (J6b2), each site's [`ic::Ic::Poly`]
+    /// naming one.
+    pub poly: Vec<[ic::Ic; ic::POLY]>,
     /// Where its source came from, for its stack frames.
     pub origin: Origin,
     /// The realm it was installed in, its functions' realm.
@@ -245,6 +248,9 @@ pub(crate) struct Vm {
     /// Lookups the inline caches answered, and those they did not.
     pub ic_hits: u64,
     pub ic_misses: u64,
+    /// The megamorphic tables (J6b2), reads' then writes', made at the
+    /// first fill: one pointer here, the loop's state kept small.
+    pub mega: Option<Box<[ic::MegaEntry]>>,
     /// The symbol errors keep their captured stacks under, which no
     /// script holds and own-key listings leave out.
     pub stack_symbol: Value,
@@ -309,6 +315,7 @@ impl Default for Vm {
             ics: true,
             ic_hits: 0,
             ic_misses: 0,
+            mega: None,
             stack_symbol: Value::UNDEFINED,
             joining: Vec::new(),
             kept_alive: Vec::new(),
@@ -611,6 +618,7 @@ impl Agent {
             keys: Vec::new(),
             names: Vec::new(),
             feedback: Vec::new(),
+            poly: Vec::new(),
             origin,
             lines: std::cell::OnceCell::new(),
             realm: self.vm.current,
@@ -1764,15 +1772,15 @@ impl Agent {
                         let (o, _ic) = (r.u(), r.u());
                         let target = self.reg(base, o);
                         let k = self.vm.acc;
-                        let v = tri!(self.get_keyed(target, k), start);
+                        let v = tri!(self.get_keyed_ic(target, k), start);
                         self.vm.acc = v;
                     }
                     Op::SetNamed => {
-                        let (o, k, _ic) = (r.u(), r.u(), r.u());
+                        let (o, k, ic) = (r.u(), r.u(), r.u());
                         let key = self.key_constant(u, fi, k);
                         let target = self.reg(base, o);
                         let v = self.vm.acc;
-                        tri!(self.set_value(target, key, v, strict), start);
+                        tri!(self.set_named(u, fi, ic, target, key, v, strict), start);
                         // A setter run by the store leaves its own result
                         // here: an assignment's value is what it stored.
                         self.vm.acc = v;
@@ -1782,7 +1790,7 @@ impl Agent {
                         let target = self.reg(base, o);
                         let kv = self.reg(base, k);
                         let v = self.vm.acc;
-                        tri!(self.set_keyed(target, kv, v, strict), start);
+                        tri!(self.set_keyed_ic(target, kv, v, strict), start);
                         // A setter run by the store leaves its own result
                         // here: an assignment's value is what it stored.
                         self.vm.acc = v;

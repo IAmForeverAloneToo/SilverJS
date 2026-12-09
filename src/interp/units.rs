@@ -240,6 +240,7 @@ impl Agent {
                     keys: Vec::new(),
                     names: Vec::new(),
                     feedback: Vec::new(),
+                    poly: Vec::new(),
                     origin: Origin::Script(Rc::from("")),
                     lines: std::cell::OnceCell::new(),
                     realm: slot.realm,

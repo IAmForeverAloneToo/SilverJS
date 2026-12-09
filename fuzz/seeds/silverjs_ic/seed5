@@ -1,0 +1,1 @@
+var r=[],xs=[{v:1},{a:0,v:2},Object.create({v:3}),{b:0,v:4},{c:0,v:5}];function f(o){return o.v}function w(o,x){o.v=x}for(var n=0;n<9;n++)for(var i=0;i<xs.length;i++){w(xs[i],n+i);r.push(f(xs[i]))}delete xs[1].v;Object.freeze(xs[3]);w(xs[3],'f');r.push(f(xs[1]),f(xs[3]),f(xs[2]));r.join()

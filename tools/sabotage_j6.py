@@ -9,7 +9,11 @@ the inline ones). J6b: inline caches (the epoch bumped when a watched
 object gains a key or changes its prototype, a prototype's property
 read only for the prototype it was found through, a root of their own
 for the kinds whose keys are not their shape's, the feedback swept of
-what a collection freed). One break at a time, restored byte for byte.
+what a collection freed). J6b2: writes, additions, polymorphic and
+megamorphic sites (an addition only to an extensible object, a watched
+one's left to the generic path, an addition kept as of its epoch, a
+megamorphic entry matched by its key, an arguments object's indices
+read through its mapping). One break at a time, restored byte for byte.
 Prints which tests each break fails, then every one of those tests no
 break failed.
 
@@ -60,10 +64,24 @@ cases = [
     # J6b: an array's shapes are not an ordinary object's.
     (O, '        ObjectKind::Array => ARRAY_ROOT,\n', '        ObjectKind::Array => ROOT,\n'),
     # J6b: feedback naming what a collection freed is forgotten.
-    (I, '                    if gone {\n', '                    if false && gone {\n'),
+    (I, '                for ic in slots.iter_mut() {\n                    if gone(*ic) {\n',
+     '                for ic in slots.iter_mut() {\n                    if false && gone(*ic) {\n'),
     # J6b: a watched object's prototype changed bumps the epoch.
     (O, '                if c.watched {\n                    shapes.bump();\n                }\n                c.proto = proto;',
      '                c.proto = proto;'),
+    # J6b2: a property added only to an object still extensible.
+    (O, '            || !cell.extensible\n            || cell.watched\n        {',
+     '            || cell.watched\n        {'),
+    # J6b2: a watched object's key added by the generic path, which bumps.
+    (O, '            || !cell.extensible\n            || cell.watched\n        {',
+     '            || !cell.extensible\n        {'),
+    # J6b2: an addition kept only as of its epoch (a setter put since).
+    (I, '            } if epoch == self.heap.shapes.epoch() => {\n                self.heap.cached_add(',
+     '            } => {\n                self.heap.cached_add('),
+    # J6b2: a megamorphic entry is its key's as well as its shape's.
+    (I, '(e.shape == shape && e.key == key).then_some(e.ic)', '(e.shape == shape).then_some(e.ic)'),
+    # J6b2: an arguments object's indices are not its vector's alone.
+    (O, '                | ObjectKind::Arguments\n                | ObjectKind::Proxy', '                | ObjectKind::Proxy'),
 ]
 
 env = dict(os.environ)
