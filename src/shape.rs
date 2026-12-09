@@ -500,21 +500,37 @@ mod tests {
     /// J6a: a collection the heap's growth asks for keeps every shape,
     /// and the symbols shapes hold as keys, until the shapes have grown
     /// enough; one that collects the shapes frees the dead ones, and the
-    /// symbols only they held.
+    /// symbols only they held. Under gc-stress every collection collects
+    /// the shapes, and this test asks that of it.
     #[test]
     fn a_collection_for_growth_keeps_the_shapes_and_their_symbols() {
+        let stress = cfg!(feature = "gc-stress");
         let mut heap = Heap::new();
         let sym = heap.symbols.alloc(SymbolCell::new(Value::UNDEFINED)).0;
         let key = PropertyKey::Symbol(sym);
         let o = object(&mut heap);
         assert!(heap.define_own_property(o, key, Descriptor::data(Value::int(7))));
         let shapes = heap.shapes.arena.len();
-        // The object dead, its shape and symbol stay through growth.
+        assert!(shapes > 1);
+        // The object dead, its shape and symbol stay through growth;
+        // under gc-stress both go.
         heap.collect_grown(std::iter::empty());
         assert!(heap.objects.get(o).is_none());
-        assert_eq!(heap.shapes.arena.len(), shapes);
-        assert!(heap.symbols.get(sym).is_some());
-        // A live object keyed by a symbol reads back after one.
+        if stress {
+            assert_eq!(heap.shapes.arena.len(), 1);
+            assert!(heap.symbols.get(sym).is_none());
+        } else {
+            assert_eq!(heap.shapes.arena.len(), shapes);
+            assert!(heap.symbols.get(sym).is_some());
+        }
+        // A live object keyed by a symbol (made again if it went) reads
+        // back after one.
+        let sym = if stress {
+            heap.symbols.alloc(SymbolCell::new(Value::UNDEFINED)).0
+        } else {
+            sym
+        };
+        let key = PropertyKey::Symbol(sym);
         let p = object(&mut heap);
         assert!(heap.define_own_property(p, key, Descriptor::data(Value::int(8))));
         heap.collect_grown([Value::reference(RefKind::Object, p)]);

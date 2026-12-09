@@ -1,0 +1,16 @@
+# Tokens for silverjs_shapes: one operation of each code (three bytes:
+# code, object, argument), on object 0 with key k0, then other objects,
+# Object.prototype as a prototype and the run of seventy names.
+assign="\x00\x00\x02"
+define="\x04\x00\x02"
+define_writable="\x34\x00\x02"
+accessor="\x06\x00\x02"
+delete="\x07\x00\x02"
+proto_other="\x09\x00\x02"
+proto_object="\x09\x00\x01"
+freeze_etc_0="\x0a\x00\x00"
+freeze_etc_1="\x0a\x00\x01"
+freeze_etc_2="\x0a\x00\x02"
+run_of_seventy="\x0b\x00\x00"
+index="\x00\x01\x00"
+symbol="\x00\x02\x0a"
