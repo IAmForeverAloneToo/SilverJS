@@ -784,3 +784,46 @@ fn a_unit_comes_back_from_its_bytes_as_it_was() {
         .expect("it reads back");
     assert_eq!(back, module);
 }
+
+#[test]
+fn a_unit_s_inline_cache_slots_are_bounded_by_its_code() {
+    // The agent makes a function's feedback as many slots as the unit
+    // says (J6b): a count read from bytes past the code is refused before
+    // anything is made for it.
+    let mut u = unit("var o = { x: 1 }; o.x + o.x;");
+    let code = u.functions[0].code.len();
+    assert!(u.functions[0].ic_slots > 0);
+    u.functions[0].ic_slots = u32::try_from(code).expect("short") + 1;
+    assert_eq!(
+        crate::compiler::unit_from_bytes(&crate::compiler::unit_to_bytes(&u))
+            .err()
+            .as_deref(),
+        Some("function 0: more inline-cache slots than the code has bytes")
+    );
+    u.functions[0].ic_slots = u32::MAX;
+    assert!(crate::compiler::unit_from_bytes(&crate::compiler::unit_to_bytes(&u)).is_err());
+}
+
+#[test]
+fn the_fuzz_input_that_asked_seventeen_gigabytes_is_refused() {
+    // silverjs_bytecode's input of CI 48256707035 (J6b1, 15bc701): the
+    // class program's unit, two of its bytes overwritten as the target
+    // does it, made a function's inline-cache count 704 million, and the
+    // agent asked for its feedback (16.9 GB) at the first read.
+    let program = "class C extends Array { #p = 1; static s = 2; m() { return this.#p + C.s; } } new C().m();";
+    let mut bytes = crate::Compiled::script(program)
+        .expect("it compiles")
+        .to_bytes();
+    let input: [u8; 8] = [0x0a, 0xd0, 0x3b, 0xff, 0xff, 0x00, 0xff, 0x2a];
+    for change in input.chunks_exact(4) {
+        let at = u32::from_le_bytes([change[0], change[1], change[2], 0]) as usize % bytes.len();
+        bytes[at] = change[3];
+    }
+    let refused = crate::Compiled::from_bytes(&bytes).err();
+    assert!(
+        refused
+            .as_deref()
+            .is_some_and(|e| e.ends_with("more inline-cache slots than the code has bytes")),
+        "{refused:?}"
+    );
+}

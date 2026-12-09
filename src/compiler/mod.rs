@@ -493,7 +493,8 @@ impl CompiledUnit {
     /// name, inline-cache slot, scope and function an operand names
     /// exists, no function's code runs off its end, only a loop's jump
     /// (which charges the step budget) goes back, a handler follows what
-    /// it guards, and no frame is larger than the stack holds. What the
+    /// it guards, no frame is larger than the stack holds, and no
+    /// function has more inline-cache slots than bytes of code. What the
     /// compiler writes always passes; a unit read from bytes must pass
     /// before it is run.
     pub fn validate(&self) -> Result<(), String> {
@@ -608,6 +609,12 @@ impl CompiledUnit {
             }
             if f.register_count as usize > crate::interp::MAX_STACK_SLOTS {
                 return fail("more registers than the stack holds".into());
+            }
+            // Each slot an operand names takes a byte of the code at
+            // least; the agent makes the function's feedback this size
+            // (J6b), so a count read from bytes is bounded by them.
+            if f.ic_slots as usize > f.code.len() {
+                return fail("more inline-cache slots than the code has bytes".into());
             }
         }
         Ok(())

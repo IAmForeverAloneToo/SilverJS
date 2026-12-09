@@ -1,8 +1,9 @@
 """SilverJS's sabotage of compiled units as bytes (J5.7b): the reader's
 stamp, the validator's rules for units read from bytes (only a loop's
 jump goes back, a handler follows what it guards), a frame's registers
-charged to the step budget, and the compiler's `continue`, which jumps
-back as a loop's jump does. Each break undoes one; a test must then
+charged to the step budget, the compiler's `continue`, which jumps
+back as a loop's jump does, and a function's inline-cache slots no
+more than its code's bytes (the agent sizes its feedback by them). Each break undoes one; a test must then
 fail. One break at a time, restored byte for byte. Prints which tests each break fails, then
 every one of those tests no break failed.
 
@@ -39,6 +40,8 @@ cases = [
     # A `continue` jumps back as a loop's jump does.
     (G, 'let op = if op == Op::Jump && target.is_some() {',
      'let op = if op == Op::Jump && target.is_some() && op == Op::Return {'),
+    # A function's inline-cache slots bounded by its code (J6b1's red).
+    (C, 'if f.ic_slots as usize > f.code.len() {', 'if f.ic_slots as usize > usize::MAX - 1 {'),
 ]
 
 env = dict(os.environ)
