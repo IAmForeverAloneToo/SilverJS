@@ -65,16 +65,30 @@ jobs:
     # The checkout is fetched as upstream has it (tools/fetch_test262.sh,
     # no line end conversion): on Windows this is what the CRLF fix is
     # for. A newly failing test fails the job; a newly passing one is
-    # listed (the expectations are updated with the next step).
-    name: test262 (${{ matrix.os }})
+    # listed (the expectations are updated with the next step). A third
+    # leg runs the same build with debug assertions on (the lead,
+    # 2026-12-09, after the compiler's own register check failed in four
+    # tests a release build passes): every such check the engine keeps,
+    # an inline cache's hits against the generic lookup among them, over
+    # the whole suite at every push.
+    name: test262 (${{ matrix.os }}${{ matrix.rustflags && ', debug assertions' || '' }})
     needs: guard
     if: needs.guard.outputs.skip != 'true'
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        include:
+          - os: ubuntu-latest
+            rustflags: ""
+          - os: windows-latest
+            rustflags: ""
+          - os: ubuntu-latest
+            rustflags: "-C debug-assertions"
     runs-on: ${{ matrix.os }}
     timeout-minutes: 180
+    # The job's, so that the build cache's key has it too.
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/rust
@@ -116,7 +130,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: failure()
         with:
-          name: test262-${{ matrix.os }}-log
+          name: test262-${{ matrix.os }}${{ matrix.rustflags && '-debug-assertions' || '' }}-log
           path: test262.log
 
   fuzz:
