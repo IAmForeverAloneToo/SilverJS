@@ -1,0 +1,1 @@
+var P=function(){this.a=1;this.b=2};P.prototype.get=function(){return this.a+this.b};var s=0;for(var i=0;i<200;i++){var o=new P();if(i==100)Object.defineProperty(P.prototype,'get',{value:function(){return -1}});s+=o.get()}s

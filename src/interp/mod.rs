@@ -24,6 +24,7 @@ mod asyncfn;
 mod class;
 mod eval;
 pub(crate) mod generator;
+pub(crate) mod ic;
 mod iter;
 pub(crate) mod modules;
 mod units;
@@ -89,6 +90,9 @@ pub(crate) struct Installed {
     /// one string every closure of it holds: this agent's, as its strings
     /// are, never the shared code's.
     pub names: Vec<Value>,
+    /// Each function's inline caches' feedback (J6b), made at the first
+    /// write to one: this agent's, never the shared code's.
+    pub feedback: Vec<Box<[ic::Ic]>>,
     /// Where its source came from, for its stack frames.
     pub origin: Origin,
     /// The realm it was installed in, its functions' realm.
@@ -230,6 +234,11 @@ pub(crate) struct Vm {
     pub natives: Vec<NativeFrame>,
     /// The next frame pushed is a getter's or setter's.
     pub accessor_call: bool,
+    /// Whether the inline caches are on (J6b).
+    pub ics: bool,
+    /// Lookups the inline caches answered, and those they did not.
+    pub ic_hits: u64,
+    pub ic_misses: u64,
     /// The symbol errors keep their captured stacks under, which no
     /// script holds and own-key listings leave out.
     pub stack_symbol: Value,
@@ -289,6 +298,9 @@ impl Default for Vm {
             pc: 0,
             natives: Vec::new(),
             accessor_call: false,
+            ics: true,
+            ic_hits: 0,
+            ic_misses: 0,
             stack_symbol: Value::UNDEFINED,
             joining: Vec::new(),
             kept_alive: Vec::new(),
@@ -552,6 +564,7 @@ impl Agent {
             strings: Vec::new(),
             keys: Vec::new(),
             names: Vec::new(),
+            feedback: Vec::new(),
             origin,
             lines: std::cell::OnceCell::new(),
             realm: self.vm.current,
@@ -576,6 +589,7 @@ impl Agent {
             u.strings = vec![Vec::new(); code.functions.len()];
             u.keys = vec![Vec::new(); code.functions.len()];
             u.names = vec![Value::UNDEFINED; code.functions.len()];
+            u.feedback = vec![Box::default(); code.functions.len()];
         }
         self.fill_function(index, 0, &[])
     }
@@ -1695,10 +1709,10 @@ impl Agent {
                         );
                     }
                     Op::GetNamed => {
-                        let (o, k, _ic) = (r.u(), r.u(), r.u());
+                        let (o, k, ic) = (r.u(), r.u(), r.u());
                         let key = self.key_constant(u, fi, k);
                         let target = self.reg(base, o);
-                        self.vm.acc = tri!(self.get_value(target, key), start);
+                        self.vm.acc = tri!(self.get_named(u, fi, ic, target, key), start);
                     }
                     Op::GetKeyed => {
                         let (o, _ic) = (r.u(), r.u());

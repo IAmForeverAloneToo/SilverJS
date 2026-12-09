@@ -1,0 +1,1 @@
+var t=new Int8Array(4),r=[];function g(o){return o['1.5']+o.length}for(var i=0;i<20;i++){r.push(g(i&1?t:[1,2]));r.push(g(new String('ab')))}Object.prototype['1.5']='x';r.push(g({}),g(t));Object.freeze(Object.prototype);r.join()

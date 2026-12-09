@@ -18,7 +18,7 @@
 
 pub(crate) use crate::internal::InternalCell;
 pub(crate) use crate::object::ObjectCell;
-use crate::shape::{MIN_SHAPES_COLLECTED, ROOT, Shapes};
+use crate::shape::{MIN_SHAPES_COLLECTED, ROOTS, Shapes};
 pub(crate) use crate::string::StringCell;
 use crate::string::{Atoms, BUFFER_FROM, PropertyKey, Shared, Units, concat_window};
 use crate::table::Strength;
@@ -610,7 +610,9 @@ impl Heap {
         self.shapes.marking = shapes;
         if self.shapes.marking {
             self.shapes.arena.begin_collection();
-            self.shapes.arena.keep(ROOT);
+            for root in 0..ROOTS {
+                self.shapes.arena.keep(root);
+            }
         }
         self.strings.begin_collection();
         self.symbols.begin_collection();

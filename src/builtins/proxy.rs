@@ -472,7 +472,7 @@ impl Agent {
 
     /// [[Get]]'s rest, given what the heap found.
     #[inline(never)]
-    fn o_got(&mut self, got: Got, key: PropertyKey, receiver: Value) -> Res<Value> {
+    pub(crate) fn o_got(&mut self, got: Got, key: PropertyKey, receiver: Value) -> Res<Value> {
         match got {
             Got::Value(v) => Ok(v),
             Got::Getter(g) if g.is_undefined() => Ok(Value::UNDEFINED),

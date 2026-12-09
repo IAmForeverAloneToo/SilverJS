@@ -31,7 +31,7 @@
 //! others keep every shape, and mark the symbols that shapes hold as
 //! keys from the list of those shapes.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
 use std::rc::Rc;
@@ -41,8 +41,20 @@ use crate::string::PropertyKey;
 use crate::value::{RefKind, Value};
 
 /// The root shape: no properties. The first cell of every agent's
-/// shapes, never collected.
+/// shapes, never collected; the root of ordinary objects' shapes.
 pub(crate) const ROOT: u32 = 0;
+/// The roots of the shapes of the objects whose own properties are not
+/// all their shapes' (J6b), one each, so that a shape tells which kind
+/// of object it is of: an array (its `length`), a `String` wrapper (its
+/// `length` and indices), a typed array (its numeric keys), and the
+/// objects whose every lookup is their own (a proxy, a module
+/// namespace). They follow [`ROOT`], never collected either.
+pub(crate) const ARRAY_ROOT: u32 = 1;
+pub(crate) const STRING_ROOT: u32 = 2;
+pub(crate) const TYPED_ROOT: u32 = 3;
+pub(crate) const EXOTIC_ROOT: u32 = 4;
+/// How many roots there are: the shapes below this.
+pub(crate) const ROOTS: u32 = 5;
 /// No shape: the root's parent.
 const NONE: u32 = u32::MAX;
 /// From this many properties on, a shape looks keys up in a table.
@@ -210,20 +222,49 @@ pub(crate) struct Shapes {
     pub(crate) symbol_keyed: Vec<u32>,
     /// The key of its tables' hash.
     hash: KeyedHash,
+    /// The prototype epoch (J6b): bumped whenever an object an inline
+    /// cache looked through (a watched object) changes its keys, their
+    /// attributes or its prototype, so that every cache of a property
+    /// found on a prototype is stale at once. It stops at its last
+    /// value, and caches of prototypes' properties are not made after.
+    epoch: Cell<u32>,
+    /// How many times it was bumped.
+    bumps: Cell<u64>,
 }
 
 impl Shapes {
     pub(crate) fn new() -> Shapes {
         let mut arena = Arena::new();
-        let (root, _) = arena.alloc(ShapeCell::root());
-        debug_assert_eq!(root, ROOT);
+        for at in 0..ROOTS {
+            let (root, _) = arena.alloc(ShapeCell::root());
+            debug_assert_eq!(root, at);
+        }
         Shapes {
             arena,
             marking: false,
             collect_at: MIN_SHAPES_COLLECTED,
             symbol_keyed: Vec::new(),
             hash: KeyedHash::random(),
+            epoch: Cell::new(0),
+            bumps: Cell::new(0),
         }
+    }
+
+    /// The prototype epoch.
+    #[inline]
+    pub(crate) fn epoch(&self) -> u32 {
+        self.epoch.get()
+    }
+
+    /// Makes every cache of a prototype's property stale.
+    pub(crate) fn bump(&self) {
+        self.epoch.set(self.epoch.get().saturating_add(1));
+        self.bumps.set(self.bumps.get() + 1);
+    }
+
+    /// How many times the epoch was bumped.
+    pub(crate) fn bumps(&self) -> u64 {
+        self.bumps.get()
     }
 
     /// The symbols the shapes hold as keys, for a collection that
@@ -511,13 +552,13 @@ mod tests {
         let o = object(&mut heap);
         assert!(heap.define_own_property(o, key, Descriptor::data(Value::int(7))));
         let shapes = heap.shapes.arena.len();
-        assert!(shapes > 1);
+        assert!(shapes > super::ROOTS as usize);
         // The object dead, its shape and symbol stay through growth;
         // under gc-stress both go.
         heap.collect_grown(std::iter::empty());
         assert!(heap.objects.get(o).is_none());
         if stress {
-            assert_eq!(heap.shapes.arena.len(), 1);
+            assert_eq!(heap.shapes.arena.len(), super::ROOTS as usize);
             assert!(heap.symbols.get(sym).is_none());
         } else {
             assert_eq!(heap.shapes.arena.len(), shapes);
@@ -537,7 +578,7 @@ mod tests {
         assert_eq!(heap.own_keys(p), vec![key]);
         // Then a full collection: nothing holds p's shape or the symbol.
         heap.collect(std::iter::empty());
-        assert_eq!(heap.shapes.arena.len(), 1);
+        assert_eq!(heap.shapes.arena.len(), super::ROOTS as usize);
         assert!(heap.symbols.get(sym).is_none());
         // Shapes past the bar: a collection for growth collects them.
         heap.shapes.collect_at = 1;
@@ -545,7 +586,7 @@ mod tests {
         let name = key_of(&mut heap, "q");
         assert!(heap.define_own_property(q, name, Descriptor::data(Value::int(1))));
         heap.collect_grown(std::iter::empty());
-        assert_eq!(heap.shapes.arena.len(), 1);
+        assert_eq!(heap.shapes.arena.len(), super::ROOTS as usize);
     }
 
     fn key_of(heap: &mut Heap, name: &str) -> PropertyKey {
@@ -609,13 +650,14 @@ mod tests {
         let shape = |heap: &Heap, o: u32| heap.objects.get(o).and_then(ObjectCell::shape);
         assert_eq!(shape(&heap, x), shape(&heap, y));
         assert_ne!(shape(&heap, x), shape(&heap, z));
-        // Root, a, a-b, b, b-a.
-        assert_eq!(heap.shapes.arena.len(), 5);
+        // The roots, a, a-b, b, b-a.
+        let roots = super::ROOTS as usize;
+        assert_eq!(heap.shapes.arena.len(), roots + 4);
         let w = make(&mut heap, &[a, b, c]);
-        assert_eq!(heap.shapes.arena.len(), 6);
+        assert_eq!(heap.shapes.arena.len(), roots + 5);
         // Without z and w: b, b-a and a-b-c die, and a-b forgets a-b-c.
         heap.collect([x, y].map(|o| Value::reference(RefKind::Object, o)));
-        assert_eq!(heap.shapes.arena.len(), 3);
+        assert_eq!(heap.shapes.arena.len(), roots + 2);
         let again = make(&mut heap, &[a, b, c]);
         assert!(
             heap.objects

@@ -266,6 +266,7 @@ impl Agent {
         // live ones).
         self.vm.installs = 0;
         self.drop_dead_units();
+        self.sweep_feedback();
         // The registries whose targets died: a cleanup job each.
         for i in std::mem::take(&mut self.heap.finalized) {
             let table = Value::reference(crate::value::RefKind::Internal, i);
@@ -987,6 +988,11 @@ impl<'a> Scope<'a> {
 
     pub fn heap_stats(&self) -> HeapStats {
         self.agent.heap_stats()
+    }
+
+    /// What the agent's inline caches did so far (J6b).
+    pub fn ic_stats(&self) -> crate::IcStats {
+        self.agent.ic_stats()
     }
 
     /// Compiles `source` as a script and runs it in the agent's realm

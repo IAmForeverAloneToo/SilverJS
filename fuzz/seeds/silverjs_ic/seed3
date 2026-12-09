@@ -1,0 +1,1 @@
+var o={};for(var i=0;i<100;i++)o['k'+i]=i;var c=Object.create(o),r=0;for(i=0;i<100;i++){r+=c['k'+(i%10)];r+=c.k5;if(i==50)delete o.k1;if(i==60)Object.freeze(o)}var px=new Proxy({},{get:function(t,k){return k}});function h(x){return x.k5}h(c);h(c);h(px)+r

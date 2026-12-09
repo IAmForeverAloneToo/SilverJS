@@ -64,6 +64,8 @@ mod generator_tests;
 #[cfg(test)]
 mod heap_tests;
 #[cfg(test)]
+mod ic_tests;
+#[cfg(test)]
 mod interp_tests;
 #[cfg(test)]
 mod iter_tests;
@@ -110,6 +112,7 @@ pub use embed::{
 };
 pub use heap::HeapStats;
 pub use interp::Interrupt;
+pub use interp::ic::IcStats;
 pub use string::{Atom, PropertyKey};
 pub use unicode_tables::UNICODE_VERSION;
 

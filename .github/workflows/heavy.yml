@@ -142,7 +142,7 @@ jobs:
             flags: -a --features gc-stress
             seconds: 3000
             timeout: 1800
-            targets: silverjs_run silverjs_gc silverjs_buffers silverjs_bigint
+            targets: silverjs_run silverjs_gc silverjs_buffers silverjs_bigint silverjs_ic
           - group: gc-stress 2
             flags: -a --features gc-stress
             seconds: 3000
@@ -152,7 +152,7 @@ jobs:
             flags: ""
             seconds: 1800
             timeout: 30
-            targets: silverjs_parse silverjs_run silverjs_gc silverjs_buffers silverjs_bytecode
+            targets: silverjs_parse silverjs_run silverjs_gc silverjs_buffers silverjs_bytecode silverjs_ic
           - group: plain 2
             flags: ""
             seconds: 1800

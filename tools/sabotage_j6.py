@@ -5,7 +5,11 @@ widened into UTF-16, a Latin-1 slice copied whole). Each break undoes
 one; a test must then fail. J6a: shapes (a transition found by key and
 attributes, a property lost last going back to the shape before, a dead
 shape forgotten by its parent, keys in the order added, the slots past
-the inline ones). One break at a time, restored byte for byte.
+the inline ones). J6b: inline caches (the epoch bumped when a watched
+object gains a key or changes its prototype, a prototype's property
+read only for the prototype it was found through, a root of their own
+for the kinds whose keys are not their shape's, the feedback swept of
+what a collection freed). One break at a time, restored byte for byte.
 Prints which tests each break fails, then every one of those tests no
 break failed.
 
@@ -26,6 +30,7 @@ S = 'src/string.rs'
 H = 'src/shape.rs'
 O = 'src/object.rs'
 P = 'src/heap.rs'
+I = 'src/interp/ic.rs'
 # At most five cases a step, on the checks that guard correctness (the
 # lead, 2026-11-25).
 cases = [
@@ -47,6 +52,18 @@ cases = [
     (H, '        keys.reverse();\n', '\n'),
     # J6a: a slot past the inline ones.
     (O, 'Some(j) => self.spill.get(j).copied(),', 'Some(j) => self.spill.get(j + 1).copied(),'),
+    # J6b: a watched object gaining a key bumps the epoch.
+    (O, '        if self.watched\n            && !matches!(found,', '        if false\n            && !matches!(found,'),
+    # J6b: a prototype's property read only through the prototype kept.
+    (O, 'if cell.shape != shape || cell.proto != Value::reference(RefKind::Object, proto) {',
+     'if cell.shape != shape {'),
+    # J6b: an array's shapes are not an ordinary object's.
+    (O, '        ObjectKind::Array => ARRAY_ROOT,\n', '        ObjectKind::Array => ROOT,\n'),
+    # J6b: feedback naming what a collection freed is forgotten.
+    (I, '                    if gone {\n', '                    if false && gone {\n'),
+    # J6b: a watched object's prototype changed bumps the epoch.
+    (O, '                if c.watched {\n                    shapes.bump();\n                }\n                c.proto = proto;',
+     '                c.proto = proto;'),
 ]
 
 env = dict(os.environ)
@@ -82,7 +99,7 @@ def locked(label, cmd, limit=None):
 
 
 # The test every case must fail.
-FILTERS = ('string::tests::', 'shape::tests::')
+FILTERS = ('string::tests::', 'shape::tests::', 'ic_tests::')
 all_tests = set()
 failed_ever = set()
 r = subprocess.run(locked('silverjs sabotage j6 list', ['cargo', 'test', '-q', '--lib', '--', '--list']), cwd=root,

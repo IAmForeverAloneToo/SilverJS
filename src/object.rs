@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::heap::{Heap, Trace};
 use crate::internal::InternalCell;
-use crate::shape::{ROOT, Shapes};
+use crate::shape::{ARRAY_ROOT, EXOTIC_ROOT, ROOT, STRING_ROOT, Shapes, TYPED_ROOT};
 use crate::string::PropertyKey;
 use crate::value::{RefKind, Value};
 
@@ -266,6 +266,10 @@ pub(crate) struct ObjectCell {
     shape: u32,
     kind: ObjectKind,
     extensible: bool,
+    /// An inline cache looked through it to a prototype's property
+    /// (J6b): a change of its keys, their attributes or its prototype
+    /// bumps the prototype epoch.
+    watched: bool,
     /// How many of its inline slots hold a property: those alone are
     /// marked.
     inline_used: u8,
@@ -389,13 +393,27 @@ pub enum SetOutcome {
     Receiver(u32),
 }
 
+/// The root of the shapes of an object of `kind`: its own, for a kind
+/// whose own properties are not all its shape's, so that no two kinds
+/// that look a key up differently share a shape.
+fn root_of(kind: ObjectKind) -> u32 {
+    match kind {
+        ObjectKind::Array => ARRAY_ROOT,
+        ObjectKind::String => STRING_ROOT,
+        ObjectKind::TypedArray => TYPED_ROOT,
+        ObjectKind::Proxy | ObjectKind::ModuleNamespace => EXOTIC_ROOT,
+        _ => ROOT,
+    }
+}
+
 impl ObjectCell {
     pub(crate) fn new(proto: Value, kind: ObjectKind) -> ObjectCell {
         ObjectCell {
             proto,
-            shape: ROOT,
+            shape: root_of(kind),
             kind,
             extensible: true,
+            watched: false,
             inline_used: 0,
             inline: [Value::UNDEFINED; INLINE],
             spill: Vec::new(),
@@ -531,6 +549,10 @@ impl ObjectCell {
     fn enter_dict(&mut self, shapes: &Shapes) {
         if self.shape == DICT {
             return;
+        }
+        // Its slots move to entries.
+        if self.watched {
+            shapes.bump();
         }
         let entries: Vec<Entry> = shapes
             .keys(self.shape)
@@ -787,7 +809,16 @@ impl ObjectCell {
             self.put_element_flags(i, value, flags);
             return;
         }
-        match self.find(shapes, key) {
+        let found = self.find(shapes, key);
+        // A key gained, or its attributes changed: a cache that looked
+        // through it is stale. (A value written in place is read where it
+        // is.)
+        if self.watched
+            && !matches!(found, Some(Named::Slot(_, was) | Named::Entry(_, was)) if was == flags)
+        {
+            shapes.bump();
+        }
+        match found {
             // The same attributes: the value written where it is.
             Some(at @ (Named::Slot(_, was) | Named::Entry(_, was))) if was == flags => {
                 if let Some(slot) = self.named_value_mut(at) {
@@ -850,7 +881,11 @@ impl ObjectCell {
             self.remove_element(i);
             return;
         }
-        match self.find(shapes, key) {
+        let found = self.find(shapes, key);
+        if self.watched && found.is_some() {
+            shapes.bump();
+        }
+        match found {
             Some(Named::Slot(slot, _)) => {
                 let last = shapes
                     .get(self.shape)
@@ -1744,6 +1779,151 @@ impl Heap {
             }
             at = self.object(p).and_then(|c| c.proto().as_object());
         }
-        self.with_object(o, |c| c.proto = proto).is_some()
+        let shapes = &self.shapes;
+        self.objects
+            .get_mut(o)
+            .map(|c| {
+                if c.watched {
+                    shapes.bump();
+                }
+                c.proto = proto;
+            })
+            .is_some()
     }
+
+    /// Whether an object's own lookup of the named `key` is its shape's
+    /// or entries' alone: not an exotic object's, an array's or a
+    /// `String` wrapper's `length`, or a typed array's numeric key.
+    fn plain_for(&self, cell: &ObjectCell, key: PropertyKey) -> bool {
+        match cell.kind {
+            ObjectKind::Proxy | ObjectKind::ModuleNamespace => false,
+            ObjectKind::Array | ObjectKind::String => key != self.length_key,
+            ObjectKind::TypedArray => self.numeric_key(key).is_none(),
+            _ => true,
+        }
+    }
+
+    /// How an inline cache may keep `[[Get]]` of the named `key` on
+    /// object `o` (J6b): an own data property by the object's shape and
+    /// slot; one found on a prototype by its shape, its prototype, the
+    /// holder and the place there, the objects past `o` up to the holder
+    /// watched from now on. None for an index, an object in dictionary
+    /// mode, an own accessor, an exotic lookup along the way, or a key
+    /// found nowhere.
+    pub(crate) fn cacheable(&mut self, o: u32, key: PropertyKey) -> Option<Cached> {
+        if let PropertyKey::Index(_) = key {
+            return None;
+        }
+        let cell = self.objects.get(o)?;
+        let shape = cell.shape()?;
+        if !self.plain_for(cell, key) {
+            return None;
+        }
+        if let Some(at) = cell.find(&self.shapes, key) {
+            return match at {
+                Named::Slot(slot, flags) if flags & ACCESSOR == 0 => Some(Cached::Own {
+                    shape,
+                    slot: u32::try_from(slot).ok()?,
+                }),
+                _ => None,
+            };
+        }
+        let proto = cell.proto().as_object()?;
+        let mut on = proto;
+        let (holder, at) = loop {
+            let c = self.objects.get(on)?;
+            if !self.plain_for(c, key) {
+                return None;
+            }
+            if let Some(found) = c.find(&self.shapes, key) {
+                let (i, flags, entry) = match found {
+                    Named::Slot(i, flags) => (i, flags, 0),
+                    Named::Entry(i, flags) => (i, flags, AT_ENTRY),
+                };
+                let i = u32::try_from(i).ok().filter(|&i| i <= AT_INDEX)?;
+                let getter = if flags & ACCESSOR != 0 { AT_GETTER } else { 0 };
+                break (on, i | entry | getter);
+            }
+            on = c.proto().as_object()?;
+        };
+        if self.shapes.epoch() == u32::MAX {
+            return None;
+        }
+        let mut w = proto;
+        loop {
+            let c = self.objects.get_mut(w)?;
+            c.watched = true;
+            if w == holder {
+                break;
+            }
+            w = c.proto().as_object()?;
+        }
+        Some(Cached::Proto {
+            shape,
+            proto,
+            holder,
+            at,
+        })
+    }
+
+    /// An own data property an inline cache kept: object `o`'s `slot`,
+    /// if it is of `shape`.
+    #[inline]
+    pub(crate) fn cached_own(&self, o: u32, shape: u32, slot: u32) -> Option<Value> {
+        let cell = self.objects.get(o)?;
+        (cell.shape == shape).then(|| cell.slot(slot as usize))
+    }
+
+    /// A prototype's property an inline cache kept, if object `o` is of
+    /// `shape` with prototype `proto` (the caller checks the epoch): the
+    /// value at `at` in `holder`, or its getter.
+    #[inline]
+    pub(crate) fn cached_proto(
+        &self,
+        o: u32,
+        shape: u32,
+        proto: u32,
+        holder: u32,
+        at: u32,
+    ) -> Option<Got> {
+        let cell = self.objects.get(o)?;
+        if cell.shape != shape || cell.proto != Value::reference(RefKind::Object, proto) {
+            return None;
+        }
+        let h = self.objects.get(holder)?;
+        let i = (at & AT_INDEX) as usize;
+        let value = if at & AT_ENTRY != 0 {
+            h.dict().get(i)?.value
+        } else {
+            h.slot(i)
+        };
+        Some(if at & AT_GETTER != 0 {
+            Got::Getter(h.accessor(value).get)
+        } else {
+            Got::Value(value)
+        })
+    }
+}
+
+/// A place an inline cache keeps on a prototype: an entry's index, not
+/// a slot's (the holder is in dictionary mode).
+const AT_ENTRY: u32 = 1 << 31;
+/// The place holds an accessor: its getter is called.
+const AT_GETTER: u32 = 1 << 30;
+/// The place's index.
+const AT_INDEX: u32 = AT_GETTER - 1;
+
+/// What an inline cache keeps of a named property's lookup (J6b).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Cached {
+    /// The receiver's own data property: its shape and the slot.
+    Own { shape: u32, slot: u32 },
+    /// On a prototype: the receiver's shape and prototype, the object
+    /// that holds it and where.
+    Proto {
+        shape: u32,
+        proto: u32,
+        holder: u32,
+        at: u32,
+    },
 }

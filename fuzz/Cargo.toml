@@ -75,6 +75,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "silverjs_ic"
+path = "fuzz_targets/silverjs_ic.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "silverjs_buffers"
 path = "fuzz_targets/silverjs_buffers.rs"
 test = false

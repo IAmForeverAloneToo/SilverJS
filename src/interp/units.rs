@@ -239,6 +239,7 @@ impl Agent {
                     strings: Vec::new(),
                     keys: Vec::new(),
                     names: Vec::new(),
+                    feedback: Vec::new(),
                     origin: Origin::Script(Rc::from("")),
                     lines: std::cell::OnceCell::new(),
                     realm: slot.realm,
