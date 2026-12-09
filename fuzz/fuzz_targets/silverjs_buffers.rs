@@ -17,12 +17,12 @@
 
 #![no_main]
 
-use std::cell::Cell;
-use std::fmt::Write;
-use std::rc::Rc;
+#[path = "deadline.rs"]
+mod deadline;
 
 use libfuzzer_sys::fuzz_target;
 use silverjs::agent::{Agent, AgentOptions, Outcome};
+use std::fmt::Write;
 
 /// The interrupt hook's calls a run may take (each 10,000 steps).
 const BUDGET: u32 = 8;
@@ -207,12 +207,7 @@ fn run(source: &str, stride: u32) -> String {
         ..AgentOptions::default()
     });
     agent.set_stress_every(stride);
-    let calls = Rc::new(Cell::new(0u32));
-    let hook = Rc::clone(&calls);
-    agent.set_interrupt(Some(Box::new(move || {
-        hook.set(hook.get() + 1);
-        hook.get() > BUDGET
-    })));
+    deadline::interrupt(&mut agent, BUDGET, &deadline::Late::default());
     agent.scope(|scope| match scope.run_script(source) {
         Ok(Outcome::Value(v)) => scope.to_text(v).unwrap_or_default(),
         Ok(Outcome::Threw(v)) => format!("threw {}", scope.to_text(v).unwrap_or_default()),
@@ -222,6 +217,7 @@ fn run(source: &str, stride: u32) -> String {
 }
 
 fuzz_target!(|data: &[u8]| {
+    deadline::begin();
     let Some((&first, rest)) = data.split_first() else {
         return;
     };

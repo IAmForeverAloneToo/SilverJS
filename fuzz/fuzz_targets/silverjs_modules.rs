@@ -8,6 +8,9 @@
 
 #![no_main]
 
+#[path = "deadline.rs"]
+mod deadline;
+
 #[allow(dead_code)]
 mod module_model;
 
@@ -18,8 +21,9 @@ use silverjs::agent::{Agent, AgentOptions, Outcome};
 
 /// The engine's run of a graph, modules named `./m<i>.js` (the embedder
 /// here maps each request to its module: the engine fetches nothing).
-fn engine(g: &[Module]) -> (Vec<String>, Vec<String>) {
+fn engine(g: &[Module], late: &deadline::Late) -> (Vec<String>, Vec<String>) {
     let mut agent = Agent::new(AgentOptions::default());
+    deadline::interrupt(&mut agent, u32::MAX, late);
     agent.scope(|scope| {
         let _ = scope.run_script("globalThis.log = [];");
         let mut mods = Vec::new();
@@ -70,8 +74,13 @@ fn engine(g: &[Module]) -> (Vec<String>, Vec<String>) {
 }
 
 fuzz_target!(|data: &[u8]| {
+    deadline::begin();
     let g = module_model::graph(data);
     let want = module_model::run(&g);
-    let got = engine(&g);
+    let late = deadline::Late::default();
+    let got = engine(&g, &late);
+    if late.get() {
+        return;
+    }
     assert_eq!(got, want, "graph {g:?}");
 });

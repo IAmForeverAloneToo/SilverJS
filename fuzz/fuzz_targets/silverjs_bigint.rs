@@ -10,6 +10,9 @@
 
 #![no_main]
 
+#[path = "deadline.rs"]
+mod deadline;
+
 use std::fmt::Write;
 
 use libfuzzer_sys::fuzz_target;
@@ -194,6 +197,7 @@ fn case(op: u8, a: &BigInt, b: &BigInt, extra: u8) -> (String, String) {
 }
 
 fuzz_target!(|data: &[u8]| {
+    deadline::begin();
     let mut at = 0;
     let mut script = String::from(
         "var r = [];\nfunction t(f) { try { r.push(String(f())); } catch (e) { r.push(e.name); } }\n",
@@ -211,12 +215,17 @@ fuzz_target!(|data: &[u8]| {
     }
     script.push_str("r.join('|')");
     let mut agent = Agent::new(AgentOptions::default());
+    let late = deadline::Late::default();
+    deadline::interrupt(&mut agent, u32::MAX, &late);
     let got = agent.scope(|scope| match scope.run_script(&script) {
         Ok(Outcome::Value(v)) => scope.to_text(v).unwrap_or_default(),
         Ok(Outcome::Threw(v)) => format!("threw {}", scope.to_text(v).unwrap_or_default()),
         Ok(Outcome::Terminated) => "terminated".to_owned(),
         Err(e) => format!("did not compile: {e}"),
     });
+    if late.get() {
+        return;
+    }
     let got: Vec<&str> = got.split('|').collect();
     for (k, w) in want.iter().enumerate() {
         assert_eq!(

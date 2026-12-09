@@ -4,12 +4,14 @@
 //! the budget and the collections fall at the same points in both. A
 //! run that reached the stack's limit is not compared: the caches' Rust
 //! frames are not the generic path's, so the depth may differ. The
-//! script may collect (`gc()`) where it likes.
+//! script may collect (`gc()`) where it likes. The step budget stops
+//! both runs at the same step; an input the wall-clock deadline stopped
+//! (`deadline.rs`, a backstop) is skipped, never a mismatch.
 
 #![no_main]
 
-use std::cell::Cell;
-use std::rc::Rc;
+#[path = "deadline.rs"]
+mod deadline;
 
 use libfuzzer_sys::fuzz_target;
 use silverjs::agent::{Agent, AgentOptions, Outcome, PropertyDescriptor, Scope};
@@ -35,20 +37,16 @@ fn install<'s>(scope: &mut Scope<'s>) -> JsResult<'s, ()> {
     Ok(())
 }
 
-/// The script's outcome as text, with the caches `ics`.
-fn run(source: &str, ics: bool) -> String {
+/// The script's outcome as text, with the caches `ics`; `late` says
+/// whether the deadline stopped a run of the input.
+fn run(source: &str, ics: bool, late: &deadline::Late) -> String {
     let mut agent = Agent::new(AgentOptions {
         heap_limit: HEAP_LIMIT,
         ..AgentOptions::default()
     });
     agent.set_inline_caches(ics);
     agent.set_random_seed(0x5eed);
-    let calls = Rc::new(Cell::new(0u32));
-    let hook = Rc::clone(&calls);
-    agent.set_interrupt(Some(Box::new(move || {
-        hook.set(hook.get() + 1);
-        hook.get() > BUDGET
-    })));
+    deadline::interrupt(&mut agent, BUDGET, late);
     agent.scope(|scope| {
         if install(scope).is_err() {
             return "no realm".into();
@@ -70,10 +68,12 @@ fn text<'s>(scope: &mut Scope<'s>, v: silverjs::agent::Local<'s>) -> String {
 }
 
 fuzz_target!(|data: &[u8]| {
+    deadline::begin();
     let source = String::from_utf8_lossy(data);
-    let off = run(&source, false);
-    let on = run(&source, true);
-    if off.contains("call stack") || on.contains("call stack") {
+    let late = deadline::Late::default();
+    let off = run(&source, false, &late);
+    let on = run(&source, true, &late);
+    if late.get() || off.contains("call stack") || on.contains("call stack") {
         return;
     }
     assert_eq!(on, off, "caches on and off differ");

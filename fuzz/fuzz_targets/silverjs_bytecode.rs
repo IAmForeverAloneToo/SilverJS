@@ -9,13 +9,13 @@
 
 #![no_main]
 
-use std::cell::Cell;
-use std::rc::Rc;
-use std::sync::OnceLock;
+#[path = "deadline.rs"]
+mod deadline;
 
 use libfuzzer_sys::fuzz_target;
 use silverjs::Compiled;
 use silverjs::agent::{Agent, AgentOptions};
+use std::sync::OnceLock;
 
 /// The interrupt hook's calls a run may take (each 10,000 steps): as few
 /// as `silverjs_gc`'s, since a mutated loop allocates as it likes, and
@@ -56,6 +56,7 @@ fn units() -> &'static [Vec<u8>] {
 }
 
 fuzz_target!(|data: &[u8]| {
+    deadline::begin();
     let bytes = if data.starts_with(b"SJSU") {
         data.to_vec()
     } else {
@@ -78,12 +79,7 @@ fuzz_target!(|data: &[u8]| {
         heap_limit: HEAP_LIMIT,
         ..AgentOptions::default()
     });
-    let calls = Rc::new(Cell::new(0u32));
-    let hook = Rc::clone(&calls);
-    agent.set_interrupt(Some(Box::new(move || {
-        hook.set(hook.get() + 1);
-        hook.get() > BUDGET
-    })));
+    deadline::interrupt(&mut agent, BUDGET, &deadline::Late::default());
     agent.scope(|scope| {
         let _ = scope.run_compiled(&compiled, "https://example.com/fuzz.js");
         let _ = scope.run_jobs();

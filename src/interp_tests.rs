@@ -848,3 +848,34 @@ fn collections_held_while_a_realm_is_set_up_run_past_the_budget() {
     });
     assert_eq!(agent.held_until, None);
 }
+
+#[test]
+fn a_hook_on_the_clock_ends_a_slow_loop_that_allocates() {
+    // The fuzz targets' deadline (fuzz/fuzz_targets/deadline.rs): a hook
+    // that stops a run by wall-clock time, not steps, ends even a loop
+    // that makes a string and a key at every step (slow where the heap is
+    // checked at every collection) as a terminated run, not a failure,
+    // soon after the time it was given and well inside the targets' ten
+    // seconds; and the agent runs on after it. Under gc-stress, where
+    // each allocation collects the heap and ten thousand steps of this
+    // loop (the hook is asked once each) take most of a minute, a loop
+    // that allocates nothing, held to the same time.
+    let src = if cfg!(feature = "gc-stress") {
+        "var i = 0; for (;;) { i++; }"
+    } else {
+        "var o = {}, i = 0; for (;;) { o['k' + (i++ % 1000)] = 'x'.repeat(64) + i; }"
+    };
+    let mut agent = Agent::new(AgentOptions::default());
+    let began = std::time::Instant::now();
+    agent.set_interrupt(Some(Box::new(move || {
+        began.elapsed() >= std::time::Duration::from_secs(1)
+    })));
+    assert_eq!(run_in(&mut agent, src), "terminated");
+    let took = began.elapsed();
+    assert!(
+        took < std::time::Duration::from_secs(10),
+        "ended after {took:?}"
+    );
+    agent.set_interrupt(None);
+    assert_eq!(run_in(&mut agent, "i > 1000"), "true");
+}

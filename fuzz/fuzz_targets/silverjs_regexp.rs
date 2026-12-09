@@ -13,15 +13,15 @@
 
 #![no_main]
 
-mod regexp_pattern;
+#[path = "deadline.rs"]
+mod deadline;
 
-use std::cell::Cell;
-use std::fmt::Write;
-use std::rc::Rc;
+mod regexp_pattern;
 
 use libfuzzer_sys::fuzz_target;
 use regexp_pattern::{Bytes, Pattern, node, subject};
 use silverjs::agent::{Agent, AgentOptions, Outcome};
+use std::fmt::Write;
 
 /// The cases one input may make.
 const MAX_CASES: usize = 8;
@@ -46,6 +46,7 @@ fn oracle(pattern: &str, ignore_case: bool, s: &str) -> Option<String> {
 }
 
 fuzz_target!(|data: &[u8]| {
+    deadline::begin();
     let mut b = Bytes { data, at: 0 };
     let mut script = String::from(
         "var out = [];\n\
@@ -83,12 +84,7 @@ fuzz_target!(|data: &[u8]| {
     script.push_str("out.join('\\n')");
 
     let mut agent = Agent::new(AgentOptions::default());
-    let calls = Rc::new(Cell::new(0u32));
-    let hook = Rc::clone(&calls);
-    agent.set_interrupt(Some(Box::new(move || {
-        hook.set(hook.get() + 1);
-        hook.get() > BUDGET
-    })));
+    deadline::interrupt(&mut agent, BUDGET, &deadline::Late::default());
     let got = agent.scope(|scope| match scope.run_script(&script) {
         Ok(Outcome::Value(v)) => Some(scope.to_text(v).unwrap_or_default()),
         Ok(Outcome::Threw(e)) => {

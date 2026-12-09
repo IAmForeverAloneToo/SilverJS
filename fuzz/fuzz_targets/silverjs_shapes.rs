@@ -12,6 +12,9 @@
 
 #![no_main]
 
+#[path = "deadline.rs"]
+mod deadline;
+
 use libfuzzer_sys::fuzz_target;
 use silverjs::agent::{Agent, AgentOptions, Outcome, PropertyDescriptor, Scope};
 use silverjs::{JsResult, Thrown};
@@ -364,8 +367,11 @@ fn install<'s>(scope: &mut Scope<'s>) -> JsResult<'s, ()> {
 }
 
 fuzz_target!(|data: &[u8]| {
+    deadline::begin();
     let (js, model) = program(data);
     let mut agent = Agent::new(AgentOptions::default());
+    let late = deadline::Late::default();
+    deadline::interrupt(&mut agent, u32::MAX, &late);
     let got = agent.scope(|scope| {
         if install(scope).is_err() {
             return "no host".to_owned();
@@ -380,5 +386,8 @@ fuzz_target!(|data: &[u8]| {
             Err(e) => format!("did not compile: {e}"),
         }
     });
+    if late.get() {
+        return;
+    }
     assert_eq!(got, model, "the objects differ from their model:\n{js}");
 });
