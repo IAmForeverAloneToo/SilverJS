@@ -278,3 +278,53 @@ fn awaits_take_the_reference_browsers_ticks() {
         assert_eq!(logged(&mut agent, &src), *want, "{label}");
     }
 }
+
+#[test]
+fn a_using_scope_with_a_closure_gives_its_registers_back_in_order() {
+    // A scope whose bindings a closure captures has an environment, and
+    // its disposal saves the context in a register of its own: the
+    // registers are given back last first (the compiler's check, which
+    // tests' builds keep). Test262's four cases of it, each read back.
+    assert_eq!(
+        run("var out = [];
+             {
+               function f() { return x + 1; }
+               try { f(); out.push('no throw'); } catch (e) { out.push(e.constructor.name); }
+               using x = null;
+             }
+             out.join()"),
+        "ReferenceError"
+    );
+    assert_eq!(
+        run("(function () {
+               function g() { return y; }
+               var r;
+               try { g(); r = 'no throw'; } catch (e) { r = e.constructor.name; }
+               using y = null;
+               return r;
+             })()"),
+        "ReferenceError"
+    );
+    assert_eq!(
+        run("var log = [], f = [];
+             function r(n) { return { n: n, [Symbol.dispose]() { log.push('d' + n); } }; }
+             var i = 0;
+             for (using x of [r(1), r(2), r(3)]) { f[i++] = function () { return x.n; }; }
+             f[0]() + ',' + f[1]() + ',' + f[2]() + ',' + log.join()"),
+        "1,2,3,d1,d2,d3"
+    );
+    let mut agent = Agent::new(AgentOptions::default());
+    assert_eq!(
+        logged(
+            &mut agent,
+            "var f = [];
+             function r(n) { return { n: n, async [Symbol.asyncDispose]() { log.push('d' + n); } }; }
+             (async function () {
+               var i = 0;
+               for (await using x of [r(1), r(2)]) { f[i++] = function () { return x.n; }; }
+               log.push(f[0]() + ':' + f[1]());
+             })();"
+        ),
+        "d1,d2,1:2"
+    );
+}

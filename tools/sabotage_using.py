@@ -54,6 +54,10 @@ cases = [
      '                    let _ = kept;'),
     (G, '            self.emit(Op::DisposeAdd, &[i64::from(cap), hint]);\n            self.store_name(&name.name, node.span, true)?;',
      '            let _ = (cap, hint);\n            self.store_name(&name.name, node.span, true)?;'),
+    # The registers given back last first: `awaited`, taken after the
+    # handler's context (2026-12-09).
+    (G, '        self.free(awaited);\n        if let Some(r) = context {\n            self.free(r);\n        }\n        self.free(value);',
+     '        if let Some(r) = context {\n            self.free(r);\n        }\n        self.free(awaited);\n        self.free(value);'),
     # The rest.
     ('src/builtins/generator.rs', '        agent.perform_then(wrapped, unwrap?, Value::UNDEFINED, Some(cap));',
      '        let _ = (unwrap?, cap);\n        agent.resolve_promise(promise, Value::UNDEFINED)?;'),

@@ -137,10 +137,12 @@ impl Gen<'_, '_> {
             self.jump_out(*c);
             self.bind(next);
         }
+        // Last taken, first given back: `awaited` was taken after the
+        // handler's context.
+        self.free(awaited);
         if let Some(r) = context {
             self.free(r);
         }
-        self.free(awaited);
         self.free(value);
         self.free(token);
         self.free(cap);
