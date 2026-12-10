@@ -90,13 +90,14 @@ cases = [
     (ERR, 'if options.as_object().is_some() && agent.has_property(options, cause)? {', 'if false {'),
     (URI, 'if in_set(u16::from(b), reserved) {', 'if false {'),
     (REF, 'let nt = if c.argc > 2 { agent.arg(c, 2) } else { f };', 'let nt = f;'),
-    (E, '        Ok(()) => Ok(()),\n        Err((e, Abrupt::Throw)) => {\n            agent.vm.exception = e;\n',
-        '        Ok(()) => Ok(()),\n        Err((e, Abrupt::Throw)) => {\n'),
+    (E, '        Ok(v) => Ok(v),\n        Err((e, Abrupt::Throw)) => {\n            agent.vm.exception = e;\n',
+        '        Ok(v) => Ok(v),\n        Err((e, Abrupt::Throw)) => {\n            let _ = e;\n'),
     (FUN, 'let name = match self.host_name(id) {', 'let name = match None::<&str> {'),
     # A radix of 2^k read exactly, then rounded once.
     ('src/interp/ops.rs', 'return crate::lexer::pow2_radix_value(digits, radix.trailing_zeros());',
         'return digits.chars().fold(0.0, |n, c| n * f64::from(radix) + f64::from(c.to_digit(radix).unwrap_or(0)));'),
-    ('src/interp/ops.rs', 'if !digits.chars().all(|c| c.is_digit(radix)) {', 'if false {'),
+    ('src/interp/ops.rs', 'if !digits.chars().all(|c| c.is_digit(radix)) {',
+        "if !digits.chars().all(|c| c.is_digit(radix) || c == '_') {"),
     (GLO, '} else if (r as u32).is_power_of_two() {', '} else if false {'),
 ]
 
