@@ -328,3 +328,39 @@ fn a_using_scope_with_a_closure_gives_its_registers_back_in_order() {
         "d1,d2,1:2"
     );
 }
+
+#[test]
+fn an_await_using_scope_runs_from_its_bytes_as_compiled() {
+    // The disposal loop of `await using` went back to its head by a
+    // JumpIfFalse: its unit ran as compiled and was refused from its
+    // bytes, where only a loop's jump may go back (95 Test262 tests,
+    // 2026-12-10). It goes back by a loop's jump, which charges the
+    // budget, and the unit read back runs as the one compiled.
+    let src = "var out = [];
+        (async function () {
+          await using a = { [Symbol.asyncDispose]() { out.push('a'); } },
+                      n = null,
+                      b = { [Symbol.dispose]() { out.push('b'); } };
+          for (await using x of [{ async [Symbol.asyncDispose]() { out.push('x'); } }]) {
+            out.push('body');
+          }
+        })().then(() => out.push('done'), e => out.push('threw ' + e));";
+    let compiled = crate::Compiled::script(src).expect("it compiles");
+    let back = crate::Compiled::from_bytes(&compiled.to_bytes())
+        .unwrap_or_else(|e| panic!("refused from its bytes: {e}"));
+    let mut agent = Agent::new(AgentOptions::default());
+    agent.scope(|scope| {
+        assert!(matches!(
+            scope.run_compiled(&back, "u.js"),
+            crate::Classic::Value(_)
+        ));
+        assert!(scope.run_jobs().is_ok());
+    });
+    let mut direct = Agent::new(AgentOptions::default());
+    run_in(&mut direct, src);
+    assert_eq!(
+        run_in(&mut agent, "out.join()"),
+        run_in(&mut direct, "out.join()")
+    );
+    assert_eq!(run_in(&mut agent, "out.join()"), "body,x,b,a,done");
+}

@@ -70,7 +70,9 @@ jobs:
     # 2026-12-09, after the compiler's own register check failed in four
     # tests a release build passes): every such check the engine keeps,
     # an inline cache's hits against the generic lookup among them, over
-    # the whole suite at every push.
+    # the whole suite at every push. That leg runs each script from its
+    # unit's bytes (--via-bytes, the lead, 2026-12-10): a unit the
+    # compiler makes and the bytes reader refuses fails its test.
     name: test262 (${{ matrix.os }}${{ matrix.rustflags && ', debug assertions' || '' }})
     needs: guard
     if: needs.guard.outputs.skip != 'true'
@@ -80,10 +82,13 @@ jobs:
         include:
           - os: ubuntu-latest
             rustflags: ""
+            via: ""
           - os: windows-latest
             rustflags: ""
+            via: ""
           - os: ubuntu-latest
             rustflags: "-C debug-assertions"
+            via: "--via-bytes"
     runs-on: ${{ matrix.os }}
     timeout-minutes: 180
     # The job's, so that the build cache's key has it too.
@@ -113,7 +118,7 @@ jobs:
         shell: bash
         run: |
           set +e
-          ./target/release/test262 test262-checkout --run --threads 4 > test262.log 2>&1
+          ./target/release/test262 test262-checkout --run ${{ matrix.via }} --threads 4 > test262.log 2>&1
           code=$?
           set -e
           grep '^test262 (' test262.log || true

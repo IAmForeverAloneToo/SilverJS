@@ -24,6 +24,11 @@
 //!   --update               rewrite the expectations file from this run
 //!   --all                  print every new failure, not the first 200
 //!   --threads <n>          worker threads (default: the machine's)
+//!   --via-bytes            with --run, run each script as an embedder
+//!                          runs one it kept: compiled, written to bytes,
+//!                          read back (the reader checks the unit as it
+//!                          checks any bytes) and run; a unit the reader
+//!                          refuses fails its test
 //!   <prefix>...            only tests whose path starts with one of these
 //!                          (relative to the checkout, e.g.
 //!                          test/language/expressions)
@@ -34,7 +39,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -47,7 +52,9 @@ use silverjs::agent::{
 };
 use silverjs::compiler::CompileError;
 use silverjs::parser::{Goal, parse_with_stack};
-use silverjs::{ErrorKind, ImportId, JsResult, ModuleRequest, PromiseState, Thrown};
+use silverjs::{
+    Classic, Compiled, ErrorKind, ImportId, JsResult, ModuleRequest, PromiseState, Thrown,
+};
 
 /// The Test262 revision the expectations are measured on.
 const REVISION: &str = "2e58f87d8350ad51224617a041c6e041d52f8444";
@@ -804,7 +811,7 @@ fn run_mode(
                 }
                 break;
             }
-            let done = scope.nested(|scope| match scope.run_script(text) {
+            let done = scope.nested(|scope| match run_text(scope, text)? {
                 Err(CompileError::Unsupported { feature, .. }) => {
                     Err(format!("unsupported: {feature}"))
                 }
@@ -849,6 +856,39 @@ fn run_mode(
         }
         Ok(())
     })
+}
+
+/// `--via-bytes`: each script run from its bytes.
+static VIA_BYTES: AtomicBool = AtomicBool::new(false);
+
+/// Runs `text` as a classic script, then the jobs it queued, as
+/// `run_script` does; with `--via-bytes`, from the bytes of its unit, so
+/// that a unit the compiler makes and the reader refuses fails its test
+/// (the lead, 2026-12-10, after 95 `await using` units ran as compiled
+/// and were refused from their bytes). A text that does not compile goes
+/// the usual way, for the usual error. Err: why the bytes were refused.
+fn run_text<'s>(
+    scope: &mut Scope<'s>,
+    text: &str,
+) -> Result<Result<RunOutcome<'s>, CompileError>, String> {
+    if !VIA_BYTES.load(Ordering::Relaxed) {
+        return Ok(scope.run_script(text));
+    }
+    let Ok(compiled) = Compiled::script(text) else {
+        return Ok(scope.run_script(text));
+    };
+    let compiled = Compiled::from_bytes(&compiled.to_bytes())
+        .map_err(|e| format!("refused from its bytes: {e}"))?;
+    let outcome = match scope.run_compiled(&compiled, "") {
+        Classic::Value(v) => RunOutcome::Value(v),
+        Classic::Threw(e) => RunOutcome::Threw(e),
+        Classic::Terminated => RunOutcome::Terminated,
+        Classic::Unparsed { .. } => return Err("unparsed from its bytes".to_owned()),
+    };
+    if !matches!(outcome, RunOutcome::Terminated) && scope.run_jobs().is_err() {
+        return Ok(Ok(RunOutcome::Terminated));
+    }
+    Ok(Ok(outcome))
 }
 
 /// Runs a test, in each mode its flags ask for.
@@ -1109,6 +1149,7 @@ fn main() {
             "--update" => update = true,
             "--run" => execute = true,
             "--all" => all = true,
+            "--via-bytes" => VIA_BYTES.store(true, Ordering::Relaxed),
             "--threads" => {
                 if let Some(n) = args.next().and_then(|n| n.parse().ok()) {
                     threads = n;
@@ -1120,7 +1161,7 @@ fn main() {
     }
     let Some(root) = root else {
         eprintln!(
-            "usage: test262 <test262 dir> [--run] [--expectations f] [--update] [--threads n] [prefix...]"
+            "usage: test262 <test262 dir> [--run] [--via-bytes] [--expectations f] [--update] [--threads n] [prefix...]"
         );
         std::process::exit(2);
     };

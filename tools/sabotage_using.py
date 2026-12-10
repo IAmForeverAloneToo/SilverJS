@@ -58,6 +58,11 @@ cases = [
     # handler's context (2026-12-09).
     (G, '        self.free(awaited);\n        if let Some(r) = context {\n            self.free(r);\n        }\n        self.free(value);',
      '        if let Some(r) = context {\n            self.free(r);\n        }\n        self.free(awaited);\n        self.free(value);'),
+    # A step with nothing to wait for goes round by the loop's jump,
+    # never a conditional one back (2026-12-10: 95 Test262 units refused
+    # from their bytes).
+    (G, '            self.jump(Op::JumpIfTrue, wait);\n            self.jump(Op::Jump, head);\n            self.bind(wait);',
+     '            self.jump(Op::JumpIfFalse, head);\n            self.bind(wait);'),
     # The rest.
     ('src/builtins/generator.rs', '        agent.perform_then(wrapped, unwrap?, Value::UNDEFINED, Some(cap));',
      '        let _ = (unwrap?, cap);\n        agent.resolve_promise(promise, Value::UNDEFINED)?;'),

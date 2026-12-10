@@ -386,6 +386,9 @@ impl<'s, 'a> Gen<'s, 'a> {
     pub(super) fn jump_with(&mut self, op: Op, operands: &[i64], l: Label) {
         let start = self.pc();
         let target = self.labels.get(l.0 as usize).copied().flatten();
+        // Every jump `jump_with` makes goes forward: only a loop's jump
+        // may go back, or a unit read from bytes is refused.
+        debug_assert!(target.is_none(), "{op:?} jumps back");
         let offset = target.map_or(0, |t| i64::from(t) - i64::from(start));
         let mut all = operands.to_vec();
         all.push(offset);
@@ -408,6 +411,9 @@ impl<'s, 'a> Gen<'s, 'a> {
         } else {
             op
         };
+        // No other jump goes back: the validator refuses one, so a unit
+        // that did would run as compiled and be refused from its bytes.
+        debug_assert!(target.is_none() || op == Op::JumpLoop, "{op:?} jumps back");
         let offset = target.map_or(0, |t| i64::from(t) - i64::from(start));
         if let Some(at) = encode(&mut self.code, op, &[offset])
             && target.is_none()

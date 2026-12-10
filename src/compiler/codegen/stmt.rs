@@ -108,7 +108,13 @@ impl Gen<'_, '_> {
         let step_start = self.pc();
         self.jump_with(Op::DisposeStep, &[i64::from(cap), i64::from(awaited)], done);
         if is_async {
-            self.jump(Op::JumpIfFalse, head);
+            // Only a loop's jump goes back (the validator's rule, and
+            // each one charges the budget): a step with nothing to wait
+            // for goes round by the loop's jump, past a forward test.
+            let wait = self.new_label();
+            self.jump(Op::JumpIfTrue, wait);
+            self.jump(Op::Jump, head);
+            self.bind(wait);
             self.reg_op(Op::Ldar, awaited);
             self.await_acc(Span::new(0, 0));
         }
