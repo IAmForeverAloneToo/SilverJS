@@ -17,7 +17,7 @@ use std::fmt::Write;
 
 use libfuzzer_sys::fuzz_target;
 use num_bigint::BigInt;
-use num_traits::{Signed, ToPrimitive, Zero};
+use num_traits::{Signed, Zero};
 use silverjs::agent::{Agent, AgentOptions, Outcome};
 
 /// The cases one input may make.
@@ -184,8 +184,13 @@ fn case(op: u8, a: &BigInt, b: &BigInt, extra: u8) -> (String, String) {
             (format!("BigInt('{s}')"), text(want))
         }
         _ => {
-            // Number(a) against the model's nearest double.
-            let want = a.to_f64().unwrap_or(f64::NAN);
+            // Number(a) against the nearest double, as Rust's parse of its
+            // decimal digits gives it, rounded once at any length.
+            // num-bigint's `to_f64` is no model here: past its first
+            // limb taken in part, it reads only the low bits of each
+            // limb below for a bit that breaks a tie (heavy's red,
+            // 48443268902).
+            let want: f64 = a.to_str_radix(10).parse().unwrap_or(f64::NAN);
             let literal = if want.is_infinite() {
                 if want > 0.0 { "Infinity" } else { "-Infinity" }.to_owned()
             } else {

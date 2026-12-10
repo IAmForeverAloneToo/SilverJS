@@ -986,6 +986,14 @@ mod tests {
             b("36893488147419107329").to_f64(),
             2f64.powi(65) + 2f64.powi(13)
         );
+        // A tie at the bit past the 53 kept, broken by one bit set 54
+        // bits below it, at bit 50 of its 64-bit word (heavy's red,
+        // 48443268902, where the fuzz target's model missed it): rounded
+        // up.
+        assert_eq!(
+            b("0x3535353500001d00000000000004000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000").to_f64(),
+            7.512_984_584_869_016e220
+        );
         unmetered(|f| {
             assert_eq!(
                 BigInt::from_u64(1)
