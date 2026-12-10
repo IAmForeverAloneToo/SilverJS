@@ -12,8 +12,8 @@
 //!   table, the environment restored from the register the handler
 //!   names; termination unwinds past every handler.
 //! - The step budget is charged at backward jumps and calls; every
-//!   [`STEPS_PER_CHECK`] steps the embedder's interrupt hook is asked, and
-//!   its `true` terminates the run.
+//!   [`STEPS_PER_CHECK`] steps (or as many as the embedder set) its
+//!   interrupt hook is asked, and its `true` terminates the run.
 //!
 //! Everything a frame holds is in the agent's roots: the registers, each
 //! frame's closure, receiver, new target and environments, the
@@ -207,6 +207,9 @@ pub(crate) struct Vm {
     /// The running execution context's realm.
     pub current: RealmIndex,
     pub steps: u32,
+    /// The steps between two calls of the interrupt hook
+    /// ([`STEPS_PER_CHECK`] unless the embedder asked otherwise).
+    pub steps_per_check: u32,
     /// The embedder's interrupt hook, given the stack to read.
     pub interrupt: Option<Interrupt>,
     /// The compiled regexps, each source and flags once (boxed: inline,
@@ -286,6 +289,7 @@ impl Default for Vm {
             realms: Vec::new(),
             current: 0,
             steps: STEPS_PER_CHECK,
+            steps_per_check: STEPS_PER_CHECK,
             interrupt: None,
             regexps: Default::default(),
             clock: None,
@@ -449,10 +453,23 @@ fn target(start: usize, offset: i32) -> usize {
 }
 
 impl Agent {
-    /// Sets the hook asked every [`STEPS_PER_CHECK`] steps of a run: its
-    /// `true` terminates the run (no `catch` or `finally` runs).
+    /// Sets the hook asked every [`STEPS_PER_CHECK`] steps of a run (or
+    /// as [`Agent::set_interrupt_every`] says): its `true` terminates the
+    /// run (no `catch` or `finally` runs).
     pub fn set_interrupt(&mut self, hook: Option<Box<dyn FnMut() -> bool>>) {
         self.vm.interrupt = hook.map(|mut h| -> Interrupt { Box::new(move |_| h()) });
+    }
+
+    /// Asks the interrupt hook every `steps` steps (at least one) from
+    /// now on, instead of every [`STEPS_PER_CHECK`]: where a step may cost
+    /// much (the fuzz targets' builds, which verify the heap at every
+    /// collection), a hook that stops a run by the clock acts sooner. A
+    /// budget of steps stays exact at any interval: the hook is asked
+    /// after each `steps` steps, counted as before.
+    pub fn set_interrupt_every(&mut self, steps: u32) {
+        let steps = steps.max(1);
+        self.vm.steps_per_check = steps;
+        self.vm.steps = steps;
     }
 
     /// Sets the interrupt hook as [`Agent::set_interrupt`] does, the hook
@@ -1216,7 +1233,7 @@ impl Agent {
     #[cold]
     #[inline(never)]
     fn interrupt_check(&mut self) -> Res<()> {
-        self.vm.steps = STEPS_PER_CHECK;
+        self.vm.steps = self.vm.steps_per_check;
         if self.vm.ask_interrupt() {
             return Err(Abrupt::Terminate);
         }

@@ -25,6 +25,16 @@ use silverjs::agent::Agent;
 /// How long one input's runs may take in all.
 pub const DEADLINE: Duration = Duration::from_secs(10);
 
+/// The steps between two calls of the hook: a tenth of the agent's
+/// default, since a step can cost milliseconds in these builds (an
+/// object of a hundred keys frozen at every turn of a loop took five
+/// seconds a 10,000 steps, heavy's run 48296307178), and the deadline
+/// acts only when the hook is asked.
+const CHECK_EVERY: u32 = 1_000;
+/// The calls of the hook a budget's one stands for: budgets are counted
+/// in 10,000 steps, the agent's default interval.
+const CALLS_PER_BUDGET: u32 = 10_000 / CHECK_EVERY;
+
 thread_local! {
     /// When the input being run began.
     static BEGAN: Cell<Option<Instant>> = const { Cell::new(None) };
@@ -47,12 +57,14 @@ impl Late {
     }
 }
 
-/// Sets `agent`'s interrupt hook: the run stops after `budget` calls of
-/// it (one each 10,000 steps), or at the deadline counted from
-/// [`begin`], which then sets `late`.
+/// Sets `agent`'s interrupt hook: the run stops after `budget` times
+/// 10,000 steps, or at the deadline counted from [`begin`], which then
+/// sets `late`. The hook is asked every [`CHECK_EVERY`] steps.
 pub fn interrupt(agent: &mut Agent, budget: u32, late: &Late) {
     let began = BEGAN.with(Cell::get).unwrap_or_else(Instant::now);
     let flag = late.clone();
+    let budget = budget.saturating_mul(CALLS_PER_BUDGET);
+    agent.set_interrupt_every(CHECK_EVERY);
     let mut calls = 0u32;
     agent.set_interrupt(Some(Box::new(move || {
         calls = calls.saturating_add(1);

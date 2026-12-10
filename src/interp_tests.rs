@@ -879,3 +879,36 @@ fn a_hook_on_the_clock_ends_a_slow_loop_that_allocates() {
     agent.set_interrupt(None);
     assert_eq!(run_in(&mut agent, "i > 1000"), "true");
 }
+
+#[test]
+fn the_interrupt_hook_is_asked_as_often_as_set_and_a_budget_stays_exact() {
+    // Three calls of 10,000 steps or thirty of 1,000 stop the same loop
+    // at the same step; the hook is asked ten times as often at the
+    // shorter interval; an interval of 0 is taken as 1.
+    let stopped_at = |every: Option<u32>, calls: u32| {
+        let mut agent = Agent::new(AgentOptions::default());
+        if let Some(every) = every {
+            agent.set_interrupt_every(every);
+        }
+        let asked = std::rc::Rc::new(std::cell::Cell::new(0u32));
+        let count = std::rc::Rc::clone(&asked);
+        agent.set_interrupt(Some(Box::new(move || {
+            count.set(count.get() + 1);
+            count.get() >= calls
+        })));
+        assert_eq!(
+            run_in(&mut agent, "var i = 0; for (;;) { i++; }"),
+            "terminated"
+        );
+        agent.set_interrupt(None);
+        (run_in(&mut agent, "i"), asked.get())
+    };
+    let (by_default, asked) = stopped_at(None, 3);
+    assert_eq!(asked, 3);
+    assert_eq!(stopped_at(Some(10_000), 3).0, by_default);
+    assert_eq!(stopped_at(Some(1_000), 30), (by_default.clone(), 30));
+    assert_ne!(stopped_at(Some(1_000), 3).0, by_default);
+    let (one, asked) = stopped_at(Some(0), 5);
+    assert_eq!(asked, 5);
+    assert!(one.parse::<u32>().is_ok_and(|i| i < 10), "{one}");
+}

@@ -42,6 +42,9 @@ cases = [
      'let op = if op == Op::Jump && target.is_some() && op == Op::Return {'),
     # A function's inline-cache slots bounded by its code (J6b1's red).
     (C, 'if f.ic_slots as usize > f.code.len() {', 'if f.ic_slots as usize > usize::MAX - 1 {'),
+    # The hook asked at the interval the embedder set (heavy's red,
+    # 48296307178).
+    (I, '        self.vm.steps = self.vm.steps_per_check;\n', '        self.vm.steps = STEPS_PER_CHECK;\n'),
 ]
 
 env = dict(os.environ)
