@@ -45,6 +45,10 @@ cases = [
     # The hook asked at the interval the embedder set (heavy's red,
     # 48296307178).
     (I, '        self.vm.steps = self.vm.steps_per_check;\n', '        self.vm.steps = STEPS_PER_CHECK;\n'),
+    # An inline-cache slot named by one site at most (J6b1's GetNamed
+    # answered one key with another's slot).
+    (C, 'IdxKind::Ic => *value >= i64::from(f.ic_slots) || !ics.insert(*value),',
+     'IdxKind::Ic => *value >= i64::from(f.ic_slots),'),
 ]
 
 env = dict(os.environ)

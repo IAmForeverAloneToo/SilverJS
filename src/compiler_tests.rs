@@ -827,3 +827,34 @@ fn the_fuzz_input_that_asked_seventeen_gigabytes_is_refused() {
         "{refused:?}"
     );
 }
+
+#[test]
+fn an_inline_cache_slot_named_by_two_sites_is_refused() {
+    // Each site has a slot of its own: two that shared one, of two keys,
+    // would each be answered with what the other's lookup found (J6b1's
+    // `GetNamed` read one key's slot for the other). The compiler never
+    // shares one; bytes that do are refused.
+    let mut u = unit("var o = { x: 1, y: 2 }; o.x + o.y;");
+    let mut sites = Vec::new();
+    let mut pc = 0;
+    while let Some(i) = decode(&u.functions[0].code, pc) {
+        if i.op == Op::GetNamed && i.len == 4 {
+            sites.push((i.pc as usize + 3, i.operands[2]));
+        }
+        pc += i.len;
+    }
+    let [(_, first), (second, other)] = sites[..] else {
+        panic!("two sites: {sites:?}");
+    };
+    assert_ne!(first, other);
+    let bytes = crate::compiler::unit_to_bytes(&u);
+    assert!(crate::compiler::unit_from_bytes(&bytes).is_ok());
+    u.functions[0].code[second] = u8::try_from(first).expect("small");
+    let refused = crate::compiler::unit_from_bytes(&crate::compiler::unit_to_bytes(&u)).err();
+    assert!(
+        refused.as_deref().is_some_and(
+            |e| e.contains("GetNamed") && e.ends_with(&format!("operand 2 is {first}"))
+        ),
+        "{refused:?}"
+    );
+}

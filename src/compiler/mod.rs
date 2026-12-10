@@ -494,7 +494,8 @@ impl CompiledUnit {
     /// exists, no function's code runs off its end, only a loop's jump
     /// (which charges the step budget) goes back, a handler follows what
     /// it guards, no frame is larger than the stack holds, and no
-    /// function has more inline-cache slots than bytes of code. What the
+    /// function has more inline-cache slots than bytes of code or names
+    /// one twice. What the
     /// compiler writes always passes; a unit read from bytes must pass
     /// before it is run.
     pub fn validate(&self) -> Result<(), String> {
@@ -509,6 +510,11 @@ impl CompiledUnit {
         for (fi, f) in self.functions.iter().enumerate() {
             let fail = |what: String| Err(format!("function {fi}: {what}"));
             let mut starts = std::collections::HashSet::new();
+            // Each inline-cache slot named by one operand at most: a slot
+            // shared by two sites (of two keys) would answer one with
+            // what the other found. A set of those seen, not a vector
+            // sized by the count, which is bounded below.
+            let mut ics: std::collections::HashSet<i64> = std::collections::HashSet::new();
             let mut jumps = Vec::new();
             let mut pc = 0u32;
             let mut last = None;
@@ -555,7 +561,7 @@ impl CompiledUnit {
                                     .and_then(|v| f.constants.get(v)),
                                 Some(Constant::String(_))
                             ),
-                            IdxKind::Ic => *value >= i64::from(f.ic_slots),
+                            IdxKind::Ic => *value >= i64::from(f.ic_slots) || !ics.insert(*value),
                             IdxKind::Scope => {
                                 usize::try_from(*value).map_or(true, |v| v >= self.scopes.len())
                             }
