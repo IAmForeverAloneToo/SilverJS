@@ -14,7 +14,10 @@
 //! backstop. A target that compares a run with something else (the
 //! caches on and off, a model of what the script must give) compares
 //! nothing for an input the deadline stopped: it is skipped, not a
-//! mismatch.
+//! mismatch. A run under [`watch`] gives its value only as the target
+//! says it wants it, [`Run::in_time`] to compare it or [`Run::any`]
+//! otherwise, so that no target can compare a late run by forgetting a
+//! flag (heavy's red, 48443268902: silverjs_gc did).
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -45,33 +48,52 @@ pub fn begin() {
     BEGAN.with(|b| b.set(Some(Instant::now())));
 }
 
-/// Whether the deadline stopped a run of the input.
-#[derive(Clone, Default)]
-pub struct Late(Rc<Cell<bool>>);
+/// What a run under [`watch`] came to, and whether the deadline stopped
+/// it. Its value is had only by saying how it is wanted.
+#[must_use = "take the run's value by `in_time` (to compare it) or `any`"]
+pub struct Run<T> {
+    value: T,
+    late: bool,
+}
 
-impl Late {
-    /// The deadline stopped a run.
+impl<T> Run<T> {
+    /// The run's value, or `None` if the deadline stopped it: what a
+    /// target that compares the run (with another run, or a model) takes,
+    /// skipping the input on `None`.
     #[allow(dead_code)]
-    pub fn get(&self) -> bool {
-        self.0.get()
+    pub fn in_time(self) -> Option<T> {
+        (!self.late).then_some(self.value)
+    }
+
+    /// The run's value, whatever stopped it: for a target that compares
+    /// nothing (the run must not panic, or must stay within its heap).
+    #[allow(dead_code)]
+    pub fn any(self) -> T {
+        self.value
     }
 }
 
-/// Sets `agent`'s interrupt hook: the run stops after `budget` times
-/// 10,000 steps, or at the deadline counted from [`begin`], which then
-/// sets `late`. The hook is asked every [`CHECK_EVERY`] steps.
-pub fn interrupt(agent: &mut Agent, budget: u32, late: &Late) {
+/// Runs `f` on `agent` with its interrupt hook set: the run stops after
+/// `budget` times 10,000 steps, or at the deadline counted from
+/// [`begin`]. The hook is asked every [`CHECK_EVERY`] steps.
+pub fn watch<T>(agent: &mut Agent, budget: u32, f: impl FnOnce(&mut Agent) -> T) -> Run<T> {
     let began = BEGAN.with(Cell::get).unwrap_or_else(Instant::now);
-    let flag = late.clone();
+    let late = Rc::new(Cell::new(false));
+    let flag = Rc::clone(&late);
     let budget = budget.saturating_mul(CALLS_PER_BUDGET);
     agent.set_interrupt_every(CHECK_EVERY);
     let mut calls = 0u32;
     agent.set_interrupt(Some(Box::new(move || {
         calls = calls.saturating_add(1);
         if began.elapsed() >= DEADLINE {
-            flag.0.set(true);
+            flag.set(true);
             return true;
         }
         calls > budget
     })));
+    let value = f(agent);
+    Run {
+        value,
+        late: late.get(),
+    }
 }

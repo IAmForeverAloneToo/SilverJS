@@ -207,13 +207,17 @@ fn run(source: &str, stride: u32) -> String {
         ..AgentOptions::default()
     });
     agent.set_stress_every(stride);
-    deadline::interrupt(&mut agent, BUDGET, &deadline::Late::default());
-    agent.scope(|scope| match scope.run_script(source) {
-        Ok(Outcome::Value(v)) => scope.to_text(v).unwrap_or_default(),
-        Ok(Outcome::Threw(v)) => format!("threw {}", scope.to_text(v).unwrap_or_default()),
-        Ok(Outcome::Terminated) => "terminated".to_owned(),
-        Err(e) => format!("did not compile: {e}"),
+    // Its checks are the script's own: any end but "ok" or a run
+    // stopped, by the budget or the deadline, fails.
+    deadline::watch(&mut agent, BUDGET, |agent| {
+        agent.scope(|scope| match scope.run_script(source) {
+            Ok(Outcome::Value(v)) => scope.to_text(v).unwrap_or_default(),
+            Ok(Outcome::Threw(v)) => format!("threw {}", scope.to_text(v).unwrap_or_default()),
+            Ok(Outcome::Terminated) => "terminated".to_owned(),
+            Err(e) => format!("did not compile: {e}"),
+        })
     })
+    .any()
 }
 
 fuzz_target!(|data: &[u8]| {

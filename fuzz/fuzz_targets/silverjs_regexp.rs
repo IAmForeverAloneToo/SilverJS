@@ -84,17 +84,21 @@ fuzz_target!(|data: &[u8]| {
     script.push_str("out.join('\\n')");
 
     let mut agent = Agent::new(AgentOptions::default());
-    deadline::interrupt(&mut agent, BUDGET, &deadline::Late::default());
-    let got = agent.scope(|scope| match scope.run_script(&script) {
-        Ok(Outcome::Value(v)) => Some(scope.to_text(v).unwrap_or_default()),
-        Ok(Outcome::Threw(e)) => {
-            panic!("the script threw {}", scope.to_text(e).unwrap_or_default())
-        }
-        Ok(Outcome::Terminated) => None,
-        Err(e) => panic!("the script did not compile: {e}\n{script}"),
+    let got = deadline::watch(&mut agent, BUDGET, |agent| {
+        agent.scope(|scope| match scope.run_script(&script) {
+            Ok(Outcome::Value(v)) => Some(scope.to_text(v).unwrap_or_default()),
+            Ok(Outcome::Threw(e)) => {
+                panic!("the script threw {}", scope.to_text(e).unwrap_or_default())
+            }
+            Ok(Outcome::Terminated) => None,
+            Err(e) => panic!("the script did not compile: {e}\n{script}"),
+        })
     });
-    // The end of the budget is the bound working, not an answer.
-    let Some(got) = got else { return };
+    // The end of the budget or the deadline is the bound working, not an
+    // answer.
+    let Some(got) = got.in_time().flatten() else {
+        return;
+    };
     let lines: Vec<&str> = got.split('\n').collect();
     assert_eq!(lines.len(), cases.len(), "{got}");
     for ((pattern, flags, s, expect), line) in cases.iter().zip(lines) {

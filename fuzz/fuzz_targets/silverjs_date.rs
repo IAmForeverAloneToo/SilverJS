@@ -100,16 +100,17 @@ if (t === t) {
 bad.length ? bad.join('; ') : 'ok ' + t
 "#;
 
-fn run(source: &str, zone: Option<Box<dyn TimeZone>>, late: &deadline::Late) -> String {
+fn run(source: &str, zone: Option<Box<dyn TimeZone>>) -> deadline::Run<String> {
     let mut agent = Agent::new(AgentOptions::default());
-    deadline::interrupt(&mut agent, u32::MAX, late);
     agent.set_clock(Some(Box::new(|| 1_795_435_200_000.0)));
     agent.set_time_zone(zone);
-    agent.scope(|scope| match scope.run_script(source) {
-        Ok(Outcome::Value(v)) => scope.to_text(v).unwrap_or_default(),
-        Ok(Outcome::Threw(v)) => format!("threw {}", scope.to_text(v).unwrap_or_default()),
-        Ok(Outcome::Terminated) => "terminated".to_owned(),
-        Err(e) => format!("did not compile: {e}"),
+    deadline::watch(&mut agent, u32::MAX, |agent| {
+        agent.scope(|scope| match scope.run_script(source) {
+            Ok(Outcome::Value(v)) => scope.to_text(v).unwrap_or_default(),
+            Ok(Outcome::Threw(v)) => format!("threw {}", scope.to_text(v).unwrap_or_default()),
+            Ok(Outcome::Terminated) => "terminated".to_owned(),
+            Err(e) => format!("did not compile: {e}"),
+        })
     })
 }
 
@@ -132,11 +133,9 @@ fn check_table() {
         source.push(',');
     }
     source.push_str("].map(function (s) { return String(Date.parse(s)); }).join('|')");
-    let late = deadline::Late::default();
-    let got = run(&source, None, &late);
-    if late.get() {
+    let Some(got) = run(&source, None).in_time() else {
         return;
-    }
+    };
     let got: Vec<&str> = got.split('|').collect();
     assert_eq!(got.len(), TABLE.len(), "{got:?}");
     for ((s, want), got) in TABLE.iter().zip(got) {
@@ -159,8 +158,7 @@ fuzz_target!(|data: &[u8]| {
             _ => Some(Box::new(Summer)),
         };
         let start = Instant::now();
-        let late = deadline::Late::default();
-        let got = run(&source, tz, &late);
+        let got = run(&source, tz);
         assert!(
             start.elapsed() < LIMIT,
             "slow: {:?}\n{text:?}",
@@ -168,9 +166,9 @@ fuzz_target!(|data: &[u8]| {
         );
         // Past the deadline (under gc-stress, which has no limit): not
         // compared.
-        if late.get() {
+        let Some(got) = got.in_time() else {
             return;
-        }
+        };
         assert!(got.starts_with("ok "), "{got}\n{text:?}");
         if zone == 0
             && let Some(&(_, want)) = TABLE.iter().find(|(s, _)| *s == text)

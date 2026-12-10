@@ -79,9 +79,11 @@ fuzz_target!(|data: &[u8]| {
         heap_limit: HEAP_LIMIT,
         ..AgentOptions::default()
     });
-    deadline::interrupt(&mut agent, BUDGET, &deadline::Late::default());
-    agent.scope(|scope| {
-        let _ = scope.run_compiled(&compiled, "https://example.com/fuzz.js");
-        let _ = scope.run_jobs();
-    });
+    deadline::watch(&mut agent, BUDGET, |agent| {
+        agent.scope(|scope| {
+            let _ = scope.run_compiled(&compiled, "https://example.com/fuzz.js");
+            let _ = scope.run_jobs();
+        })
+    })
+    .any();
 });

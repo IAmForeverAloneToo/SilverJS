@@ -370,24 +370,26 @@ fuzz_target!(|data: &[u8]| {
     deadline::begin();
     let (js, model) = program(data);
     let mut agent = Agent::new(AgentOptions::default());
-    let late = deadline::Late::default();
-    deadline::interrupt(&mut agent, u32::MAX, &late);
-    let got = agent.scope(|scope| {
-        if install(scope).is_err() {
-            return "no host".to_owned();
-        }
-        match scope.run_script(&js) {
-            Ok(Outcome::Value(v)) => scope.to_text(v).unwrap_or_else(|_| "(ToString)".to_owned()),
-            Ok(Outcome::Threw(v)) => {
-                let text = scope.to_text(v).unwrap_or_else(|_| "(ToString)".to_owned());
-                format!("threw {text}")
+    let got = deadline::watch(&mut agent, u32::MAX, |agent| {
+        agent.scope(|scope| {
+            if install(scope).is_err() {
+                return "no host".to_owned();
             }
-            Ok(Outcome::Terminated) => "terminated".to_owned(),
-            Err(e) => format!("did not compile: {e}"),
-        }
+            match scope.run_script(&js) {
+                Ok(Outcome::Value(v)) => {
+                    scope.to_text(v).unwrap_or_else(|_| "(ToString)".to_owned())
+                }
+                Ok(Outcome::Threw(v)) => {
+                    let text = scope.to_text(v).unwrap_or_else(|_| "(ToString)".to_owned());
+                    format!("threw {text}")
+                }
+                Ok(Outcome::Terminated) => "terminated".to_owned(),
+                Err(e) => format!("did not compile: {e}"),
+            }
+        })
     });
-    if late.get() {
+    let Some(got) = got.in_time() else {
         return;
-    }
+    };
     assert_eq!(got, model, "the objects differ from their model:\n{js}");
 });

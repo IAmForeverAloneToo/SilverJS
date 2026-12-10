@@ -37,26 +37,26 @@ fn install<'s>(scope: &mut Scope<'s>) -> JsResult<'s, ()> {
     Ok(())
 }
 
-/// The script's outcome as text, with the caches `ics`; `late` says
-/// whether the deadline stopped a run of the input.
-fn run(source: &str, ics: bool, late: &deadline::Late) -> String {
+/// The script's outcome as text, with the caches `ics`.
+fn run(source: &str, ics: bool) -> deadline::Run<String> {
     let mut agent = Agent::new(AgentOptions {
         heap_limit: HEAP_LIMIT,
         ..AgentOptions::default()
     });
     agent.set_inline_caches(ics);
     agent.set_random_seed(0x5eed);
-    deadline::interrupt(&mut agent, BUDGET, late);
-    agent.scope(|scope| {
-        if install(scope).is_err() {
-            return "no realm".into();
-        }
-        match scope.run_script(source) {
-            Ok(Outcome::Value(v)) => format!("value {}", text(scope, v)),
-            Ok(Outcome::Threw(v)) => format!("threw {}", text(scope, v)),
-            Ok(Outcome::Terminated) => "terminated".into(),
-            Err(e) => format!("syntax {e}"),
-        }
+    deadline::watch(&mut agent, BUDGET, |agent| {
+        agent.scope(|scope| {
+            if install(scope).is_err() {
+                return "no realm".into();
+            }
+            match scope.run_script(source) {
+                Ok(Outcome::Value(v)) => format!("value {}", text(scope, v)),
+                Ok(Outcome::Threw(v)) => format!("threw {}", text(scope, v)),
+                Ok(Outcome::Terminated) => "terminated".into(),
+                Err(e) => format!("syntax {e}"),
+            }
+        })
     })
 }
 
@@ -70,10 +70,13 @@ fn text<'s>(scope: &mut Scope<'s>, v: silverjs::agent::Local<'s>) -> String {
 fuzz_target!(|data: &[u8]| {
     deadline::begin();
     let source = String::from_utf8_lossy(data);
-    let late = deadline::Late::default();
-    let off = run(&source, false, &late);
-    let on = run(&source, true, &late);
-    if late.get() || off.contains("call stack") || on.contains("call stack") {
+    let Some(off) = run(&source, false).in_time() else {
+        return;
+    };
+    let Some(on) = run(&source, true).in_time() else {
+        return;
+    };
+    if off.contains("call stack") || on.contains("call stack") {
         return;
     }
     assert_eq!(on, off, "caches on and off differ");

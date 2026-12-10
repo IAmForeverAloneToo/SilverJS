@@ -50,23 +50,25 @@ fuzz_target!(|data: &[u8]| {
         web_platform: Some("Window"),
         ..AgentOptions::default()
     });
-    deadline::interrupt(&mut agent, BUDGET, &deadline::Late::default());
-    agent.scope(|scope| {
-        if install(scope).is_err() {
-            return;
-        }
-        // The value or the thrown value made text, which may run script
-        // too (a `toString`, a `stack` formatted).
-        match scope.run_script(&source) {
-            Ok(Outcome::Value(v) | Outcome::Threw(v)) => {
-                let _ = scope.to_text(v);
+    deadline::watch(&mut agent, BUDGET, |agent| {
+        agent.scope(|scope| {
+            if install(scope).is_err() {
+                return;
             }
-            Ok(Outcome::Terminated) | Err(_) => {}
-        }
-        // The heap stays under its limit (but for the small error that
-        // reports reaching it).
-        scope.collect();
-        let used = scope.heap_stats().bytes;
-        assert!(used <= HEAP_LIMIT + SLACK, "{used} bytes in use");
-    });
+            // The value or the thrown value made text, which may run script
+            // too (a `toString`, a `stack` formatted).
+            match scope.run_script(&source) {
+                Ok(Outcome::Value(v) | Outcome::Threw(v)) => {
+                    let _ = scope.to_text(v);
+                }
+                Ok(Outcome::Terminated) | Err(_) => {}
+            }
+            // The heap stays under its limit (but for the small error that
+            // reports reaching it).
+            scope.collect();
+            let used = scope.heap_stats().bytes;
+            assert!(used <= HEAP_LIMIT + SLACK, "{used} bytes in use");
+        })
+    })
+    .any();
 });

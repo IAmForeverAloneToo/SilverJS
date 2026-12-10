@@ -48,29 +48,30 @@ const STRIDES: [u32; 4] = [1, 2, 8, 64];
 /// What the script came to, as text: its value or thrown value made a
 /// string (which may run script), or how it ended otherwise; collecting
 /// every `stride`-th allocation (0: only as the heap grows).
-fn run(source: &str, stride: u32) -> String {
+fn run(source: &str, stride: u32) -> deadline::Run<String> {
     let mut agent = Agent::new(AgentOptions {
         heap_limit: 16 << 20,
         ..AgentOptions::default()
     });
     agent.set_stress_every(stride);
     agent.set_random_seed(0x5eed);
-    deadline::interrupt(&mut agent, BUDGET, &deadline::Late::default());
-    agent.scope(|scope| {
-        if install(scope).is_err() {
-            return "no host".to_owned();
-        }
-        let text = |scope: &mut Scope<'_>, v| match scope.to_text(v) {
-            Ok(t) => t,
-            Err(Thrown::Value(_)) => "(ToString threw)".to_owned(),
-            Err(Thrown::Terminated) => "(ToString terminated)".to_owned(),
-        };
-        match scope.run_script(source) {
-            Ok(Outcome::Value(v)) => format!("value {}", text(scope, v)),
-            Ok(Outcome::Threw(v)) => format!("threw {}", text(scope, v)),
-            Ok(Outcome::Terminated) => "terminated".to_owned(),
-            Err(e) => format!("did not compile: {e}"),
-        }
+    deadline::watch(&mut agent, BUDGET, |agent| {
+        agent.scope(|scope| {
+            if install(scope).is_err() {
+                return "no host".to_owned();
+            }
+            let text = |scope: &mut Scope<'_>, v| match scope.to_text(v) {
+                Ok(t) => t,
+                Err(Thrown::Value(_)) => "(ToString threw)".to_owned(),
+                Err(Thrown::Terminated) => "(ToString terminated)".to_owned(),
+            };
+            match scope.run_script(source) {
+                Ok(Outcome::Value(v)) => format!("value {}", text(scope, v)),
+                Ok(Outcome::Threw(v)) => format!("threw {}", text(scope, v)),
+                Ok(Outcome::Terminated) => "terminated".to_owned(),
+                Err(e) => format!("did not compile: {e}"),
+            }
+        })
     })
 }
 
@@ -81,7 +82,16 @@ fuzz_target!(|data: &[u8]| {
     };
     let stride = STRIDES[usize::from(first) % STRIDES.len()];
     let source = String::from_utf8_lossy(rest);
-    let plain = run(&source, 0);
-    let stressed = run(&source, stride);
+    // A run the deadline stopped compares nothing: the stressed one, which
+    // marks the stack every few allocations, is the slower (heavy's red,
+    // 48443268902: a recursion to the stack's bound, collecting every
+    // second allocation, ran past the deadline where the plain run threw
+    // its RangeError).
+    let Some(plain) = run(&source, 0).in_time() else {
+        return;
+    };
+    let Some(stressed) = run(&source, stride).in_time() else {
+        return;
+    };
     assert_eq!(plain, stressed, "a collection changed the outcome");
 });
