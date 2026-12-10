@@ -1343,7 +1343,7 @@ fn push_code_point(out: &mut Vec<u16>, code: u32) {
 /// The value of `digits` in a radix of `2^bits`, rounded to the nearest
 /// double, ties to even (section 12.9.3.3's MV, rounded as section 6.1.6.1
 /// says).
-fn pow2_radix_value(digits: &str, bits: u32) -> f64 {
+pub(crate) fn pow2_radix_value(digits: &str, bits: u32) -> f64 {
     // At least 124 significant bits are kept, far more than a double's
     // 53 and its rounding bit; what does not fit counts in the exponent
     // and, if any of it is nonzero, sets a sticky bit.

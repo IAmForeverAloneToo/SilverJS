@@ -93,14 +93,12 @@ pub(crate) fn string_to_number(units: &[u16]) -> f64 {
         if digits.is_empty() {
             return f64::NAN;
         }
-        let mut n = 0.0f64;
-        for c in digits.chars() {
-            let Some(d) = c.to_digit(radix) else {
-                return f64::NAN;
-            };
-            n = n * f64::from(radix) + f64::from(d);
+        if !digits.chars().all(|c| c.is_digit(radix)) {
+            return f64::NAN;
         }
-        return n;
+        // Rounded once, as a literal is: adding digit by digit in a
+        // double rounds at each and can end a unit off.
+        return crate::lexer::pow2_radix_value(digits, radix.trailing_zeros());
     }
     let (sign, body) = match text.as_bytes().first() {
         Some(b'+') => (1.0, text.get(1..).unwrap_or("")),

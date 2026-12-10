@@ -1278,6 +1278,11 @@ pub(crate) fn parse_int(agent: &mut Agent, c: Call) -> Res<Value> {
         // Decimal digits read as a decimal literal, correctly rounded.
         let text: String = digits.iter().map(|&u| char::from(u as u8)).collect();
         text.parse::<f64>().unwrap_or(f64::NAN)
+    } else if (r as u32).is_power_of_two() {
+        // A radix of 2, 4, 8, 16 or 32 is read exactly, then rounded once
+        // (the section's mathInt is approximated only in other radixes).
+        let text: String = digits.iter().map(|&u| char::from(u as u8)).collect();
+        crate::lexer::pow2_radix_value(&text, (r as u32).trailing_zeros())
     } else {
         let mut n = 0.0f64;
         for &u in digits {
