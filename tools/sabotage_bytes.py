@@ -3,7 +3,9 @@ stamp, the validator's rules for units read from bytes (only a loop's
 jump goes back, a handler follows what it guards), a frame's registers
 charged to the step budget, the compiler's `continue`, which jumps
 back as a loop's jump does, and a function's inline-cache slots no
-more than its code's bytes (the agent sizes its feedback by them). Each break undoes one; a test must then
+more than its code's bytes (the agent sizes its feedback by them), and
+the agent's deadline, checked before the hook and after each
+collection. Each break undoes one; a test must then
 fail. One break at a time, restored byte for byte. Prints which tests each break fails, then
 every one of those tests no break failed.
 
@@ -49,6 +51,11 @@ cases = [
     # answered one key with another's slot).
     (C, 'IdxKind::Ic => *value >= i64::from(f.ic_slots) || !ics.insert(*value),',
      'IdxKind::Ic => *value >= i64::from(f.ic_slots),'),
+    # The deadline stops a run without asking the hook, and is checked
+    # after each collection (heavy's red, 48443268902: 1,000 steps of
+    # collections took 13 s between two of the hook's calls).
+    (I, '        if self.past_deadline() {\n            return true;\n        }\n', ''),
+    ('src/agent.rs', '        if self.vm.past_deadline() {\n            self.vm.steps = 1;\n        }\n', ''),
 ]
 
 env = dict(os.environ)

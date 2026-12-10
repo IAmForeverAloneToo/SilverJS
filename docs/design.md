@@ -217,6 +217,15 @@ with an uncatchable termination that unwinds without running any
 keeps its meaning; the numbers differ between backends, so
 differential runs never compare budgets.
 
+**The deadline** (2026-12-10). `Agent::set_deadline` stops every run
+from an instant on, whatever the hook says: checked where the hook is
+asked, before it (a run it stops does not ask the hook, so a budget the
+hook counts in calls stays exact), and after every collection, which
+then stops the run at its next step. Time can go to collections between
+two of the hook's calls: under stress, with the heap verified at each,
+1,000 steps took 13 s. The fuzz targets' ten-second deadline is the
+agent's; it is the mechanism for a browser's stop of a runaway page too.
+
 **A later baseline JIT** (after J8, a note of its own): a template
 compiler from bytecode to x86-64, one machine sequence per
 instruction, reading the same IC slots, the same frame layout. It needs

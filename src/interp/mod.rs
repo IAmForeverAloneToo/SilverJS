@@ -212,6 +212,9 @@ pub(crate) struct Vm {
     pub steps_per_check: u32,
     /// The embedder's interrupt hook, given the stack to read.
     pub interrupt: Option<Interrupt>,
+    /// When a run is stopped whatever the hook says
+    /// ([`Agent::set_deadline`]).
+    pub deadline: Option<std::time::Instant>,
     /// The compiled regexps, each source and flags once (boxed: inline,
     /// its 72 bytes moved the fields after it, and an A/B had the
     /// closures bench about 12% slower).
@@ -291,6 +294,7 @@ impl Default for Vm {
             steps: STEPS_PER_CHECK,
             steps_per_check: STEPS_PER_CHECK,
             interrupt: None,
+            deadline: None,
             regexps: Default::default(),
             clock: None,
             time_zone: None,
@@ -320,6 +324,11 @@ impl Vm {
     /// Asks the interrupt hook, if one is set, the stack given it to
     /// read: whether to stop the run.
     pub(crate) fn ask_interrupt(&mut self) -> bool {
+        // Past the deadline the run stops, and the hook is not asked: a
+        // budget the hook counts in calls stays exact.
+        if self.past_deadline() {
+            return true;
+        }
         let Some(hook) = self.interrupt.as_mut() else {
             return false;
         };
@@ -328,6 +337,12 @@ impl Vm {
             natives: &self.natives,
             units: &self.unit_slots,
         })
+    }
+
+    /// Whether the deadline has passed.
+    pub(crate) fn past_deadline(&self) -> bool {
+        self.deadline
+            .is_some_and(|at| std::time::Instant::now() >= at)
     }
 
     /// Every value the interpreter holds that refers to the heap (the
@@ -470,6 +485,20 @@ impl Agent {
         let steps = steps.max(1);
         self.vm.steps_per_check = steps;
         self.vm.steps = steps;
+    }
+
+    /// Stops every run from `at` on, whatever the interrupt hook says,
+    /// until it is set again (`None`: no deadline). It is checked where the
+    /// hook is asked, before the hook, which a run stopped by it does not
+    /// ask (a budget the hook counts stays exact), and after every
+    /// collection, where a run's time may go between two of the hook's
+    /// calls (a collection at every few allocations, as under stress, of
+    /// a heap verified at each, took 13 s a 1,000 steps): a collection past
+    /// it stops the run at the next step. A run it stops ends as one the
+    /// hook stops does, terminated. Where the clock is not to be had
+    /// (`std::time::Instant` on `wasm32-unknown-unknown`), set none.
+    pub fn set_deadline(&mut self, at: Option<std::time::Instant>) {
+        self.vm.deadline = at;
     }
 
     /// Sets the interrupt hook as [`Agent::set_interrupt`] does, the hook

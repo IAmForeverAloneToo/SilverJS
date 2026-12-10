@@ -912,3 +912,53 @@ fn the_interrupt_hook_is_asked_as_often_as_set_and_a_budget_stays_exact() {
     assert_eq!(asked, 5);
     assert!(one.parse::<u32>().is_ok_and(|i| i < 10), "{one}");
 }
+
+/// An agent whose hook counts its calls and stops the run at the first.
+fn counting_hook(agent: &mut Agent) -> std::rc::Rc<std::cell::Cell<u32>> {
+    let asked = std::rc::Rc::new(std::cell::Cell::new(0u32));
+    let count = std::rc::Rc::clone(&asked);
+    agent.set_interrupt(Some(Box::new(move || {
+        count.set(count.get() + 1);
+        true
+    })));
+    asked
+}
+
+#[test]
+fn the_interrupt_deadline_stops_a_run_without_asking_the_hook() {
+    // Past the deadline a run stops where the hook would be asked, and the
+    // hook is not: a budget it counts in calls stays exact. Cleared, runs
+    // go on as before.
+    let mut agent = Agent::new(AgentOptions::default());
+    run_in(&mut agent, "0");
+    let asked = counting_hook(&mut agent);
+    agent.set_deadline(Some(std::time::Instant::now()));
+    assert_eq!(run_in(&mut agent, "for (;;) {}"), "terminated");
+    assert_eq!(asked.get(), 0);
+    agent.set_deadline(None);
+    assert_eq!(run_in(&mut agent, "for (;;) {}"), "terminated");
+    assert_eq!(asked.get(), 1);
+}
+
+#[test]
+fn the_interrupt_deadline_is_checked_after_each_collection() {
+    // A collection past the deadline stops the run at the next step, long
+    // before the hook's next call: a run's time may go to collections
+    // between two of them. Here one comes within 1,000 allocations, the
+    // hook's call only after 100,000 steps.
+    let mut agent = Agent::new(AgentOptions::default());
+    run_in(&mut agent, "0");
+    let asked = counting_hook(&mut agent);
+    agent.set_interrupt_every(100_000);
+    agent.set_stress_every(1_000);
+    agent.set_deadline(Some(std::time::Instant::now()));
+    assert_eq!(
+        run_in(&mut agent, "var n = 0; for (;;) { n++; [n]; }"),
+        "terminated"
+    );
+    assert_eq!(asked.get(), 0);
+    agent.set_deadline(None);
+    agent.set_interrupt(None);
+    let turns: u32 = run_in(&mut agent, "n").parse().expect("a count");
+    assert!(turns <= 1_000, "{turns} turns of the loop");
+}

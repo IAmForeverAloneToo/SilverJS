@@ -280,6 +280,10 @@ impl Agent {
                 .push_back(crate::builtins::promise::Job::Cleanup { table });
         }
         self.next_collection = ((self.heap.bytes() as f64 * GROWTH) as usize).max(FIRST_COLLECTION);
+        // Past the deadline, the next step asks (Agent::set_deadline).
+        if self.vm.past_deadline() {
+            self.vm.steps = 1;
+        }
     }
 
     /// The heap's statistics, read in constant time: counts the arenas
