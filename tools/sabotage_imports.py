@@ -1,7 +1,8 @@
 """SilverJS's sabotage of dynamic import (J4.7c): the import attributes
 a host takes, an evaluation's rejection reaching the import, one
 `import.meta` object per module, the unfinished imports' promises kept
-by the collector, and a finished import's module run in a later job.
+by the collector, a finished import's module run in a later job, and
+what the embedder's hooks throw made the exception.
 Each break undoes one; a module test must then fail. One break at a
 time, restored byte for byte. Prints which tests each break fails, then
 every one of those tests no break failed.
@@ -36,6 +37,10 @@ cases = [
     # A finished import's module runs in a later job.
     (M, '                self.perform_then(loaded, cell, cell, None);\n',
      '                self.import_settled(cell, Value::UNDEFINED, false)?;\n'),
+    # What a hook throws is the exception (a later step's case, as the
+    # lead asked on 2026-12-10: the one test gap the built-ins pass found).
+    ('src/embed.rs', '        Ok(()) => Ok(()),\n        Err((e, Abrupt::Throw)) => {\n            agent.vm.exception = e;\n',
+     '        Ok(()) => Ok(()),\n        Err((e, Abrupt::Throw)) => {\n            let _ = e;\n'),
 ]
 
 env = dict(os.environ)

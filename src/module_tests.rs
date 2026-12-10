@@ -947,3 +947,53 @@ fn a_hook_may_finish_at_once_and_the_module_still_runs_in_a_later_job() {
     });
     assert_eq!(out, "sync,lib,then 1");
 }
+
+/// A value the embedder's hooks throw is the engine's exception: thrown
+/// at `import.meta` by its hook, and the rejection of `import()` by the
+/// import hook's.
+#[test]
+fn what_the_embedders_hooks_throw_is_what_the_script_sees() {
+    let mut agent = Agent::new(AgentOptions::default());
+    let out = agent.scope(|scope| {
+        scope.set_import_hook(|scope, _| {
+            let e = scope.new_error(crate::embed::ErrorKind::TypeError, "refused by the host")?;
+            Err(Thrown::Value(e))
+        });
+        scope.set_import_meta_hook(|scope, _, _| {
+            let e = scope.new_error(crate::embed::ErrorKind::RangeError, "no meta here")?;
+            Err(Thrown::Value(e))
+        });
+        let src = "var log = [];\n\
+                   try { import.meta; log.push('meta read'); }\n\
+                   catch (e) { log.push('meta threw ' + e.name + ': ' + e.message); }\n\
+                   import('x').then(() => log.push('imported'),\n\
+                     e => log.push('import rejected ' + e.name + ': ' + e.message))\n\
+                     .then(() => { globalThis.out = log.join(); });";
+        let text = |scope: &mut Scope<'_>, e: Local<'_>| scope.to_text(e).unwrap_or_default();
+        let m = match scope.compile_module(src, "main") {
+            Ok(m) => m,
+            Err(Thrown::Value(e)) => return format!("did not compile: {}", text(scope, e)),
+            Err(Thrown::Terminated) => return "terminated".into(),
+        };
+        if scope
+            .link_module(m, |scope, _, _| {
+                let e = scope.new_error(crate::embed::ErrorKind::TypeError, "no requests")?;
+                Err(Thrown::Value(e))
+            })
+            .is_err()
+        {
+            return "did not link".into();
+        }
+        if scope.evaluate_module(m).is_err() || scope.run_jobs().is_err() {
+            return "did not run".into();
+        }
+        match scope.run_script("String(globalThis.out)") {
+            Ok(Outcome::Value(v)) => text(scope, v),
+            _ => "?".into(),
+        }
+    });
+    assert_eq!(
+        out,
+        "meta threw RangeError: no meta here,import rejected TypeError: refused by the host"
+    );
+}
