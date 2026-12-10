@@ -55,6 +55,7 @@ cases = [
     (D, '            Kind::Close if read_number => return f64::NAN,', '            Kind::Close if false => return f64::NAN,'),
     (D, '                    zone = Some(if negative { -off } else { off });',
      '                    zone = Some(zone.unwrap_or(0.0) + if negative { -off } else { off });'),
+    (D, '                                m = m.saturating_add(mm);', '                                m += mm;'),
     (D, '        || (0x5b..=0x60).contains(&c)\n', ''),
     (D, '    while let Some(&c) = s.get(i).filter(|&&c| c != 0) {', '    while let Some(&c) = s.get(i) {'),
     (D, '    let year = if f.year <= 0 { 1 - f.year } else { f.year };', '    let year = f.year;'),

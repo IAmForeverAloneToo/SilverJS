@@ -566,6 +566,8 @@ fn millis(value: u64, digits: usize) -> u64 {
 ///   a sign.
 /// - An offset after a time or a zone's name: a sign and hours (two
 ///   digits at most, then `:mm`) or `hhmm`; it replaces the zone's.
+///   Its minutes saturate, as every number does: an offset of more than
+///   u64 holds leaves the time out of range.
 /// - The date: up to three numbers, in the order their values tell. A
 ///   number past 31, or 0, is a year; with a month's name the others
 ///   are its day; without, month, day, then year. A year below 50 is
@@ -692,7 +694,9 @@ fn legacy(s: &[u16], tz: Option<&dyn TimeZone>) -> f64 {
                             if at(k) == Some(Kind::Colon)
                                 && let Some(Kind::Number { value: mm, .. }) = at(k + 1)
                             {
-                                m += mm;
+                                // Saturating, as the value is: a minute past
+                                // u64 leaves the time out of range.
+                                m = m.saturating_add(mm);
                                 k += 2;
                             }
                             m
